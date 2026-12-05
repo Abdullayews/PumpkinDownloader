@@ -29,8 +29,17 @@ expect class PumpkinCore() {
     /** Initialize with a database path and download directory. */
     fun init(dbPath: String, downloadDir: String)
 
-    /** Enqueue an HTTP download; returns the item id ("" on failure). */
-    fun add(url: String, filename: String?, parts: Int): String
+    /** Enqueue an HTTP download with extended options; returns the item id ("" on failure). */
+    fun add(
+        url: String,
+        filename: String?,
+        parts: Int,
+        mirrors: String = "[]",
+        headers: String = "[]",
+        md5: String = "",
+        sha256: String = "",
+        cookieJar: String = "",
+    ): String
 
     /** Start/pause/resume/remove a queued item. */
     fun start(id: String): Boolean
@@ -46,6 +55,16 @@ expect class PumpkinCore() {
 
     /** Probe a URL: size, resumability and suggested filename (JSON). */
     fun probe(url: String): String
+
+    /** Apply the global network configuration (User-Agent / proxy / TLS verification). */
+    fun setConfig(userAgent: String, proxy: String, verifySsl: Boolean)
+
+    /** Pause / resume every item at once. */
+    fun pauseAll()
+    fun resumeAll()
+
+    /** Remove every item in the given states ("" = all). */
+    fun removeAll(states: String)
 
     /** Subscribe to the JSON event stream. */
     fun setEventListener(listener: (String) -> Unit)

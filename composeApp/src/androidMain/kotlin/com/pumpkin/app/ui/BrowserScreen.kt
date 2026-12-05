@@ -92,10 +92,15 @@ fun BrowserScreen(modifier: Modifier, onDownload: (String) -> Unit) {
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 WebView(ctx).apply {
+                    val cfg = DownloadManager.settings
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = true
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    if (cfg.browserDesktop) {
+                        settings.userAgentString =
+                            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+                    }
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, cfg.thirdPartyCookies)
                     webViewClient = object : WebViewClient() {
                         override fun onPageStarted(v: WebView, url: String, f: Bitmap?) {
                             current = url; address = url; sniffed.clear()

@@ -51,9 +51,17 @@ fun AppRoot(
             prefill = prefill,
             settings = com.pumpkin.app.core.DownloadManager.settings,
             onDismiss = onPrefillConsumed,
-            onConfirm = { urls, parts, _ ->
-                urls.forEach { url ->
-                    com.pumpkin.app.core.DownloadManager.add(url, parts)
+            onConfirm = { opts ->
+                opts.urls.forEach { url ->
+                    com.pumpkin.app.core.DownloadManager.addAdvanced(
+                        url = url,
+                        parts = opts.parts,
+                        mirrors = opts.mirrors,
+                        headers = opts.headers,
+                        md5 = opts.md5,
+                        sha256 = opts.sha256,
+                        cookieJar = opts.cookieJar,
+                    )
                 }
                 onPrefillConsumed()
                 tab = 0

@@ -10,7 +10,7 @@ import java.util.Locale
 object Links {
     private val urlRe = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
 
-    /** Hosts that the yt-dlp bridge handles better than plain HTTP. */
+    /** Hosts whose media is better fetched through a dedicated extractor. */
     private val ytHosts = listOf(
         "youtube.com", "youtu.be", "youtube-nocookie.com", "vimeo.com", "dailymotion.com", "twitch.tv",
         "twitter.com", "x.com", "instagram.com", "facebook.com", "fb.watch", "tiktok.com", "reddit.com",

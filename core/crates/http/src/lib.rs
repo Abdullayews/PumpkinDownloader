@@ -27,7 +27,7 @@ use tokio::time::sleep;
 /// Version reported in the default User-Agent header.
 pub const USER_AGENT: &str = concat!("pumpkin/", env!("CARGO_PKG_VERSION"));
 
-/// Upper bound on simultaneous parts per download ([1DM] feature #1: "up to 32").
+/// Upper bound on simultaneous parts per download (the spec's "up to 32").
 pub const MAX_PARTS: u32 = 32;
 /// Default number of segments for a multi-part download.
 pub const DEFAULT_PARTS: u32 = 4;
@@ -122,6 +122,8 @@ pub struct DownloadOptions {
     /// equivalent to `headers.push(("cookie",...))` but kept separate for
     /// future per-request cookie handling.
     pub cookie_header: Option<String>,
+    /// Alternate URLs tried in order when the primary one keeps failing.
+    pub mirrors: Vec<String>,
     pub expected_md5: Option<String>,
     pub expected_sha256: Option<String>,
 }
@@ -139,6 +141,7 @@ impl Default for DownloadOptions {
             resume_offsets: None,
             headers: Vec::new(),
             cookie_header: None,
+            mirrors: Vec::new(),
             expected_md5: None,
             expected_sha256: None,
         }
@@ -292,8 +295,20 @@ pub async fn download(
     if opts.parts > 1 {
         // Multi-part requires known size + range support; the probe decides.
     }
-    let shared = Shared { client, opts };
-
+    let mut shared = Shared { client, opts };
+    let probe_res = probe(&shared).await;
+    // Mirror failover: probe failures on the primary URL fall through to each
+    // mirror in order; the first one that answers wins.
+    if probe_res.is_err() && !shared.opts.mirrors.is_empty() {
+        for m in shared.opts.mirrors.clone() {
+            let mut candidate = shared.clone();
+            candidate.opts.url = m.clone();
+            if probe(&candidate).await.is_ok() {
+                shared = candidate; // carries the winning URL
+                break;
+            }
+        }
+    }
     let probe = probe(&shared).await?;
     let multipart = probe.accepts_ranges && probe.size.is_some() && shared.opts.parts > 1;
     let resume_offsets = shared.opts.resume_offsets.clone().unwrap_or_default();

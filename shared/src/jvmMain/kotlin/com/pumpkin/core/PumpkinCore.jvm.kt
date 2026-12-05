@@ -16,7 +16,16 @@ actual class PumpkinCore actual constructor() {
         File(downloadDir).mkdirs()
     }
 
-    actual fun add(url: String, filename: String?, parts: Int): String {
+    actual fun add(
+        url: String,
+        filename: String?,
+        parts: Int,
+        mirrors: String,
+        headers: String,
+        md5: String,
+        sha256: String,
+        cookieJar: String,
+    ): String {
         // Desktop bridge pending; report failure via empty id.
         return ""
     }
@@ -29,6 +38,11 @@ actual class PumpkinCore actual constructor() {
     private val rows = mutableListOf<DownloadRow>()
 
     actual fun list(): List<DownloadRow> = rows.toList()
+
+    actual fun setConfig(userAgent: String, proxy: String, verifySsl: Boolean) = Unit
+    actual fun pauseAll() = Unit
+    actual fun resumeAll() = Unit
+    actual fun removeAll(states: String) = Unit
 
     actual fun extractUrl(text: String): String {
         // Same recognition rules as the Rust implementation.

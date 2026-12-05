@@ -16,6 +16,39 @@ use uuid::Uuid;
 /// Stable version of the command/event contract .
 pub const CONTRACT_VERSION: u32 = 1;
 
+/// Global network configuration applied to every outgoing request:
+/// custom User-Agent, HTTP/HTTPS/SOCKS5 proxy, and SSL verification toggle.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct NetworkConfig {
+    pub user_agent: Option<String>,
+    pub proxy: Option<String>,
+    pub verify_ssl: bool,
+}
+
+impl NetworkConfig {
+    pub fn is_default(&self) -> bool {
+        self.user_agent.is_none() && self.proxy.is_none() && self.verify_ssl
+    }
+}
+
+/// Build the HTTP client from the effective network settings.
+pub fn build_client(cfg: &NetworkConfig) -> Result<reqwest::Client, dl::Error> {
+    let mut b = reqwest::Client::builder().user_agent(
+        cfg.user_agent
+            .clone()
+            .unwrap_or_else(|| dl::USER_AGENT.to_string()),
+    );
+    if let Some(p) = cfg.proxy.clone().filter(|s| !s.is_empty()) {
+        let proxy = reqwest::Proxy::all(&p).map_err(|e| dl::Error::Invalid(e.to_string()))?;
+        b = b.proxy(proxy);
+    }
+    if !cfg.verify_ssl {
+        b = b.danger_accept_invalid_certs(true);
+    }
+    b.build()
+        .map_err(|e| dl::Error::Invalid(format!("client build failed: {e}")))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("database: {0}")]
@@ -48,6 +81,8 @@ pub struct ItemOptions {
     pub expected_md5: Option<String>,
     pub expected_sha256: Option<String>,
     pub resume_offsets: Option<Vec<u64>>,
+    /// Alternate URLs tried in order when the primary one keeps failing.
+    pub mirrors: Vec<String>,
     /// Netscape cookie-jar file applied to this item's requests (login-gated
     /// content). Used by the download layer from P2 on.
     pub cookies_jar: Option<String>,
@@ -64,6 +99,7 @@ impl Default for ItemOptions {
             expected_md5: None,
             expected_sha256: None,
             resume_offsets: None,
+            mirrors: Vec::new(),
             cookies_jar: None,
         }
     }
@@ -149,6 +185,7 @@ pub struct Engine {
     db: Mutex<rusqlite::Connection>,
     controls: Mutex<HashMap<Uuid, CtrlSlot>>,
     max_concurrent: Mutex<usize>,
+    network: Mutex<NetworkConfig>,
     events: tokio::sync::broadcast::Sender<Event>,
     download_dir: PathBuf,
 }
@@ -162,13 +199,14 @@ impl Engine {
         // in `running` with no live worker behind them. Mark them `paused` so
         // the queue survives the restart and resume is possible.
         let orphaned: usize = conn
-.execute("UPDATE queue SET state='paused' WHERE state='running'", [])
-.unwrap_or(0);
+            .execute("UPDATE queue SET state='paused' WHERE state='running'", [])
+            .unwrap_or(0);
         let (tx, _rx) = tokio::sync::broadcast::channel(512);
         let engine = Self {
             db: Mutex::new(conn),
             controls: Mutex::new(HashMap::new()),
             max_concurrent: Mutex::new(3),
+            network: Mutex::new(NetworkConfig::default()),
             events: tx,
             download_dir,
         };
@@ -182,6 +220,16 @@ impl Engine {
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
         self.events.subscribe()
+    }
+
+    /// Replace the global network configuration (User-Agent / proxy / SSL).
+    pub fn set_network(&self, cfg: NetworkConfig) {
+        *self.network.lock().unwrap() = cfg;
+    }
+
+    /// Current network configuration (used to build per-request clients).
+    pub fn network(&self) -> NetworkConfig {
+        self.network.lock().unwrap().clone()
     }
 
     pub fn set_concurrency(&self, n: usize) {
@@ -255,7 +303,15 @@ impl Engine {
     }
 
     /// Spawn the worker task for an item (only Http is implemented in M1).
+    /// The `client` argument is used as-is when the network configuration is
+    /// default; otherwise a configured client is built from the settings.
     pub async fn start(&self, id: Uuid, client: reqwest::Client) -> Result<(), Error> {
+        let cfg = self.network();
+        let client = if cfg.is_default() {
+            client
+        } else {
+            build_client(&cfg)?
+        };
         let item = self.get(id)?;
         let Source::Http { url } = item.source else {
             return Err(Error::Other("torrent/hls start arrives in M7".into()));
@@ -283,6 +339,7 @@ impl Engine {
 .and_then(|text| cookies_jar_to_header(&text)),
             expected_md5: item.opts.expected_md5.clone(),
             expected_sha256: item.opts.expected_sha256.clone(),
+            mirrors: item.opts.mirrors.clone(),
             honor_retry_after: true,
         };
 

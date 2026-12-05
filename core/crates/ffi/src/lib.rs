@@ -15,7 +15,7 @@ use jni::{JNIEnv, JavaVM};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use pumpkin_engine::{Engine, ItemOptions, Source};
+use pumpkin_engine::{Engine, ItemOptions, NetworkConfig, Source};
 use uuid::Uuid;
 
 struct Global {
@@ -24,6 +24,25 @@ struct Global {
 }
 
 static GLOBAL: OnceLock<Global> = OnceLock::new();
+
+/// Apply the global network configuration (User-Agent / proxy / SSL).
+#[no_mangle]
+pub extern "system" fn Java_com_pumpkin_core_Native_nativeSetConfig(
+    mut env: JNIEnv,
+    _class: JClass,
+    user_agent: JString,
+    proxy: JString,
+    verify_ssl: jboolean,
+) {
+    let ua = env.get_string(&user_agent).map(String::from).unwrap_or_default();
+    let proxy = env.get_string(&proxy).map(String::from).unwrap_or_default();
+    let cfg = NetworkConfig {
+        user_agent: (!ua.is_empty()).then(|| ua),
+        proxy: (!proxy.is_empty()).then(|| proxy),
+        verify_ssl: verify_ssl != 0,
+    };
+    with_global(|g| g.engine.set_network(cfg));
+}
 
 fn java_vm(env: &mut JNIEnv) -> JavaVM {
     unsafe { env.get_java_vm().expect("get_java_vm") }
@@ -102,6 +121,8 @@ fn with_global<R>(f: impl FnOnce(&Global) -> R) -> R {
 }
 
 /// Add a URL to the queue; returns the item id as a Java string.
+/// `mirrors_json` = JSON array of strings, `headers_json` = JSON array of
+/// [name, value] pairs; empty strings mean "not set".
 #[no_mangle]
 pub extern "system" fn Java_com_pumpkin_core_Native_nativeAdd(
     mut env: JNIEnv,
@@ -109,6 +130,11 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeAdd(
     url: JString,
     filename: JString,
     parts: jint,
+    mirrors_json: JString,
+    headers_json: JString,
+    md5: JString,
+    sha256: JString,
+    cookie_jar: JString,
 ) -> jni::sys::jstring {
     let url: String = env.get_string(&url).unwrap().into();
     let filename: Option<String> = if filename.is_null() {
@@ -116,7 +142,26 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeAdd(
     } else {
         Some(env.get_string(&filename).unwrap().into())
     };
-    let opts = ItemOptions { parts: parts as u32,..Default::default() };
+    let mirrors: Vec<String> = serde_json::from_str(
+        &env.get_string(&mirrors_json).map(String::from).unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    let headers: Vec<(String, String)> = serde_json::from_str(
+        &env.get_string(&headers_json).map(String::from).unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    let md5: Option<String> = env.get_string(&md5).map(String::from).ok().filter(|s| !s.is_empty());
+    let sha256: Option<String> = env.get_string(&sha256).map(String::from).ok().filter(|s| !s.is_empty());
+    let jar: Option<String> = env.get_string(&cookie_jar).map(String::from).ok().filter(|s| !s.is_empty());
+    let opts = ItemOptions {
+        parts: parts as u32,
+        mirrors,
+        headers,
+        expected_md5: md5,
+        expected_sha256: sha256,
+        cookies_jar: jar,
+        ..Default::default()
+    };
     let res = with_global(|g| g.engine.add(Source::Http { url }, filename, opts));
     match res {
         Ok(id) => env.new_string(id.to_string()).unwrap().into_raw(),
@@ -148,10 +193,10 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeStart(
         Ok(u) => u,
         Err(_) => return 0,
     };
-    let client = reqwest::Client::builder()
-.user_agent("Pumpkin/0.1 (Android)")
-.build()
-.unwrap();
+    let client = with_global(|g| {
+        let cfg = g.engine.network();
+        pumpkin_engine::build_client(&cfg).unwrap_or_else(|_| reqwest::Client::new())
+    });
     // The engine lives in a static; move a reference into the spawned task.
     let g = GLOBAL.get().unwrap();
     let engine: &'static Engine = unsafe { std::mem::transmute(&g.engine) };
@@ -189,6 +234,42 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeResume(
     with_global(|g| g.engine.resume(id).is_ok()) as jboolean
 }
 
+/// Pause every active item at once.
+#[no_mangle]
+pub extern "system" fn Java_com_pumpkin_core_Native_nativePauseAll(_env: JNIEnv, _class: JClass) {
+    with_global(|g| g.engine.pause_all());
+}
+
+/// Resume every paused item at once.
+#[no_mangle]
+pub extern "system" fn Java_com_pumpkin_core_Native_nativeResumeAll(_env: JNIEnv, _class: JClass) {
+    with_global(|g| {
+        for it in g.engine.list() {
+            if it.state == "paused" || it.state == "queued" {
+                let _ = g.engine.resume(it.id);
+            }
+        }
+    });
+}
+
+/// Remove every item in the given state list ("running,paused,queued,..." or "" = all).
+#[no_mangle]
+pub extern "system" fn Java_com_pumpkin_core_Native_nativeRemoveAll(
+    mut env: JNIEnv,
+    _class: JClass,
+    states: JString,
+) {
+    let states: String = env.get_string(&states).map(String::from).unwrap_or_default();
+    let want: Vec<String> = states.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    with_global(|g| {
+        for it in g.engine.list() {
+            if want.is_empty() || want.contains(&it.state) {
+                let _ = g.engine.remove(it.id, false);
+            }
+        }
+    });
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_pumpkin_core_Native_nativeRemove(
     mut env: JNIEnv,
@@ -222,9 +303,10 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeProbe(
     url: JString,
 ) -> jni::sys::jstring {
     let url: String = env.get_string(&url).unwrap().into();
-    let vm = java_vm(&mut env);
-    let _ = vm;
-    let client = reqwest::Client::new();
+    let client = with_global(|g| {
+        let cfg = g.engine.network();
+        pumpkin_engine::build_client(&cfg).unwrap_or_else(|_| reqwest::Client::new())
+    });
     let out = with_global(|g| {
         g.rt.block_on(async {
             match pumpkin_http::probe_url(&url, &client).await {

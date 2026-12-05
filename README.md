@@ -21,7 +21,11 @@ Pumpkin uses your device's full bandwidth: it splits downloads into up to 32 seg
 | **Share & deep links** | Share a link from any app, open http(s)/media links, or use `pumpkin://add?url=` from a bookmarklet |
 | **Keeps running** | A foreground service with a live progress notification (pause/resume all from the notification) keeps downloads alive when the app is closed |
 | **Wi-Fi only mode** | Optional unmetered-network-only rule; queued items auto-resume when the network returns |
-| **Light/dark/system theme** | A warm pumpkin-orange Material 3 theme in light, dark or system-follow mode |
+| **Mirrors & headers** | Alternate URLs per download tried in order on failure; custom request headers and a Netscape cookies.txt for login-gated content |
+| **Integrity** | Expected MD5 / SHA-256 per item, verified while downloading |
+| **Proxy & User-Agent** | HTTP/HTTPS/SOCKS5 proxy and a custom User-Agent for the whole app; TLS verification can be relaxed for self-signed servers |
+| **Search & sort** | The queue searches by name, filters by status and sorts by size, age or name |
+| **Light/dark/AMOLED theme** | Material You wallpaper colors (Android 12+) or one of 8 fixed accents; light / dark / AMOLED-black / system modes switch live, no restart |
 
 ## How it works
 

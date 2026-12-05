@@ -25,8 +25,8 @@ import kotlinx.coroutines.launch
 /**
  * App-level download manager on top of the shared [PumpkinCore]:
  * owns the core lifecycle, exposes a reactive queue, routes engine events,
- * keeps the foreground service alive while work is running and re-checks
- * network rules (Wi-Fi-only) before every start.
+ * applies settings (network config), keeps the foreground service alive
+ * while work runs and re-checks network rules (Wi-Fi-only).
  */
 object DownloadManager {
     lateinit var app: Application; private set
@@ -40,6 +40,10 @@ object DownloadManager {
     private val _speeds = MutableStateFlow<Map<String, Pair<Long, Long>>>(emptyMap())
     val speeds: StateFlow<Map<String, Pair<Long, Long>>> = _speeds
 
+    /** Bumps whenever theme settings change so the UI recomposes. */
+    private val _themeTick = MutableStateFlow(0)
+    val themeTick: StateFlow<Int> = _themeTick
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun init(a: Application) {
@@ -50,6 +54,7 @@ object DownloadManager {
             dbPath = dir.resolve("queue.sqlite3").absolutePath,
             downloadDir = getExternalFilesDir(a).absolutePath,
         )
+        applyNetworkConfig()
         _items.value = core.list()
         core.setEventListener { json -> handleEvent(json) }
         registerNetworkCallback()
@@ -61,16 +66,48 @@ object DownloadManager {
         }
     }
 
-    /** Where downloads land on public storage (app-scoped external dir; no permission needed). */
+    /** Where downloads land (app-scoped external dir; no permission needed). */
     fun downloadDir(): java.io.File = getExternalFilesDir(app)
 
     private fun getExternalFilesDir(a: Context): java.io.File =
         a.getExternalFilesDir(null)?.let { java.io.File(it, "downloads") } ?: java.io.File(a.filesDir, "downloads")
 
+    // -------------------------------------------------------------- config
+
+    /** Push proxy / User-Agent / TLS settings into the Rust core. */
+    fun applyNetworkConfig() {
+        core.setConfig(settings.userAgent, settings.proxy, settings.verifySsl)
+    }
+
+    /** Engine concurrency is enforced by the queue; kept for future cores. */
+    fun applyConcurrency() {
+        // The Rust engine caps itself; nothing to push yet.
+    }
+
+    /** Signal the theme changed (accent / mode / dynamic) without a restart. */
+    fun notifyThemeChanged() {
+        _themeTick.update { it + 1 }
+    }
+
     // -------------------------------------------------------------- commands
 
     fun add(url: String, parts: Int): String? {
         val id = core.add(url, null, parts)
+        if (id.isNotEmpty()) startIfAllowed(id)
+        return id.ifEmpty { null }
+    }
+
+    /** Extended add with mirrors, headers, hashes and a cookie-jar path. */
+    fun addAdvanced(
+        url: String,
+        parts: Int,
+        mirrors: String,
+        headers: String,
+        md5: String,
+        sha256: String,
+        cookieJar: String,
+    ): String? {
+        val id = core.add(url, null, parts, mirrors, headers, md5, sha256, cookieJar)
         if (id.isNotEmpty()) startIfAllowed(id)
         return id.ifEmpty { null }
     }
@@ -84,11 +121,17 @@ object DownloadManager {
 
     fun pause(id: String) { core.pause(id); refresh() }
     fun resume(id: String) { startIfAllowed(id) }
-    fun pauseAll() { _items.value.forEach { core.pause(it.id) }; refresh() }
-    fun resumeAll() { _items.value.forEach { startIfAllowed(it.id) } }
+    fun pauseAll() { core.pauseAll(); refresh() }
+    fun resumeAll() { if (networkAllowed()) { core.resumeAll() }; refresh() }
+
+    fun removeAll(vararg states: String) {
+        core.removeAll(states.joinToString(","))
+        _speeds.value = emptyMap()
+        refresh()
+    }
 
     fun remove(id: String, deleteFile: Boolean) {
-        core.remove(id, deleteFile)
+        core.remove(id, deleteFile && !settings.keepPartialOnRemove)
         _speeds.update { it - id }
         refresh()
     }
@@ -124,8 +167,10 @@ object DownloadManager {
         val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                // Network came back: auto-resume queued items.
-                _items.value.filter { it.state == "paused" }.forEach { startIfAllowed(it.id) }
+                // Network came back: auto-resume paused/queued items if allowed.
+                if (settings.autoRetry) {
+                    _items.value.filter { it.state == "paused" }.forEach { startIfAllowed(it.id) }
+                }
             }
         })
     }
@@ -140,7 +185,7 @@ object DownloadManager {
         runCatching { app.stopService(Intent(app, DownloadService::class.java)) }
     }
 
-    /** Called by the service when the list changes; also used for notifications. */
+    /** Completion notification entry point. */
     fun notifyDone(row: DownloadRow) {
         if (settings.notifyDone) Notifs.done(app, row)
     }

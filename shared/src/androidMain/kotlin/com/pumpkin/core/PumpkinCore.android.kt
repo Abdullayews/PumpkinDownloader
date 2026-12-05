@@ -1,10 +1,7 @@
 package com.pumpkin.core
 
 import android.util.Log
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 
 /**
@@ -19,8 +16,16 @@ actual class PumpkinCore actual constructor() {
         Native.nativeInit(dbPath, downloadDir, NativeCallbacks)
     }
 
-    actual fun add(url: String, filename: String?, parts: Int): String =
-        Native.nativeAdd(url, filename, parts)
+    actual fun add(
+        url: String,
+        filename: String?,
+        parts: Int,
+        mirrors: String,
+        headers: String,
+        md5: String,
+        sha256: String,
+        cookieJar: String,
+    ): String = Native.nativeAdd(url, filename, parts, mirrors, headers, md5, sha256, cookieJar)
 
     actual fun start(id: String): Boolean = Native.nativeStart(id)
     actual fun pause(id: String): Boolean = Native.nativePause(id)
@@ -51,6 +56,13 @@ actual class PumpkinCore actual constructor() {
 
     actual fun probe(url: String): String = Native.nativeProbe(url)
 
+    actual fun setConfig(userAgent: String, proxy: String, verifySsl: Boolean) =
+        Native.nativeSetConfig(userAgent, proxy, verifySsl)
+
+    actual fun pauseAll() = Native.nativePauseAll()
+    actual fun resumeAll() = Native.nativeResumeAll()
+    actual fun removeAll(states: String) = Native.nativeRemoveAll(states)
+
     actual fun setEventListener(listener: (String) -> Unit) {
         this.listener = listener
     }
@@ -63,7 +75,10 @@ object Native {
     }
 
     external fun nativeInit(dbPath: String, downloadDir: String, cb: Any): Int
-    external fun nativeAdd(url: String, filename: String?, parts: Int): String
+    external fun nativeAdd(
+        url: String, filename: String?, parts: Int,
+        mirrors: String, headers: String, md5: String, sha256: String, cookieJar: String,
+    ): String
     external fun nativeStart(id: String): Boolean
     external fun nativePause(id: String): Boolean
     external fun nativeResume(id: String): Boolean
@@ -71,6 +86,10 @@ object Native {
     external fun nativeList(): String
     external fun nativeProbe(url: String): String
     external fun nativeExtractUrl(text: String): String
+    external fun nativeSetConfig(userAgent: String, proxy: String, verifySsl: Boolean)
+    external fun nativePauseAll()
+    external fun nativeResumeAll()
+    external fun nativeRemoveAll(states: String)
 }
 
 /**
