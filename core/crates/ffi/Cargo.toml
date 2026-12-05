@@ -1,0 +1,19 @@
+[package]
+name = "pumpkin-ffi"
+description = "JNI bridge for the Kotlin Multiplatform app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+jni = "0.21.1"
+tokio = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+reqwest = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+pumpkin-engine = { path = "../engine" }
+pumpkin-http = { path = "../http" }

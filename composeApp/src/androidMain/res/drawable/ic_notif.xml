@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- A downward arrow into a tray: the download glyph -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,3 L12,13 L8,9 L8,12 L12,16 L16,12 L16,9 L12,13 M5,18 L19,18 L19,20 L5,20 Z" />
+</vector>

@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+.gradle/
+local.properties
+*.iml
+.idea/
+.kotlin/
+
+# Rust
+core/target/
+core/Cargo.lock
+
+# Signing
+.keystore/
+
+# Bundled native libs (built from core/)
+composeApp/src/androidMain/jniLibs/
+
+# OS
+.DS_Store
+*.zip
+*.tar.gz

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/http", "crates/cli", "crates/ffi"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "signal", "io-util"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "stream", "socks", "gzip", "http2"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+futures-util = "0.3.34"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+md-5 = "0.11.0"
+sha2 = "0.11.2"
+clap = { version = "4.6.10", features = ["derive"] }
+indicatif = "0.18.6"
+tempfile = "3.27.0"
+pumpkin-engine = { path = "crates/engine" }
+pumpkin-http = { path = "crates/http" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

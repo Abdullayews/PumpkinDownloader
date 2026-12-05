@@ -1,0 +1,25 @@
+[package]
+name = "pumpkin-cli"
+description = "Pumpkin command-line harness for the Rust core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pumpkin"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true }
+clap = { workspace = true }
+indicatif = { workspace = true }
+pumpkin-engine = { path = "../engine" }
+pumpkin-http = { path = "../http" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

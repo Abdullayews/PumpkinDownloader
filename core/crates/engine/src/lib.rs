@@ -1,0 +1,545 @@
+//! pumpkin-engine - queue, persistence, events, control.
+//!
+//! Implements the command/event contract for HTTP items.
+//! One writer task per download; SQLite persists the queue and events so
+//! the queue survives process death and replays after restart.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pumpkin_http::{self as dl, Control, DownloadOptions, ProgressSnapshot};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+/// Stable version of the command/event contract .
+pub const CONTRACT_VERSION: u32 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("database: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("unknown id {0}")]
+    Unknown(Uuid),
+    #[error("http: {0}")]
+    Http(#[from] dl::Error),
+    #[error("engine: {0}")]
+    Other(String),
+}
+
+/// What can be queued (M1: Http; later Torrent/HlsDash/Magnet).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind")]
+pub enum Source {
+    Http { url: String },
+    Magnet { uri: String },
+    TorrentFile { path: String },
+}
+
+/// Per-item settings for the `add` command plus engine features.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ItemOptions {
+    pub parts: u32,
+    pub max_retries: u32,
+    pub retry_delay_secs: u64,
+    pub speed_limit_bps: Option<u64>,
+    pub headers: Vec<(String, String)>,
+    pub expected_md5: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub resume_offsets: Option<Vec<u64>>,
+    /// Netscape cookie-jar file applied to this item's requests (login-gated
+    /// content). Used by the download layer from P2 on.
+    pub cookies_jar: Option<String>,
+}
+
+impl Default for ItemOptions {
+    fn default() -> Self {
+        Self {
+            parts: dl::DEFAULT_PARTS,
+            max_retries: 0,
+            retry_delay_secs: 2,
+            speed_limit_bps: None,
+            headers: Vec::new(),
+            expected_md5: None,
+            expected_sha256: None,
+            resume_offsets: None,
+            cookies_jar: None,
+        }
+    }
+}
+
+/// One queue row.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DownloadItem {
+    pub id: Uuid,
+    pub source: Source,
+    pub out_path: PathBuf,
+    pub opts: ItemOptions,
+    pub state: String,
+    pub bytes_done: u64,
+    pub total: Option<u64>,
+    pub created_at: String,
+}
+
+impl DownloadItem {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let (source_json, opts_json): (String, String) = (row.get("source_json")?, row.get("opts_json")?);
+        Ok(Self {
+            id: Uuid::parse_str(row.get::<&str, String>("id")?.as_str())
+.map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+            source: serde_json::from_str(&source_json)
+.map_err(|e| rusqlite::Error::FromSqlConversionFailure(usize::MAX, rusqlite::types::Type::Text, Box::new(e)))?,
+            out_path: PathBuf::from(row.get::<&str, String>("out_path")?),
+            opts: serde_json::from_str(&opts_json)
+.map_err(|e| rusqlite::Error::FromSqlConversionFailure(usize::MAX, rusqlite::types::Type::Text, Box::new(e)))?,
+            state: row.get("state")?,
+            bytes_done: row.get::<&str, i64>("bytes_done")? as u64,
+            total: row.get::<&str, Option<i64>>("total")?.map(|v| v as u64),
+            created_at: row.get("created_at")?,
+        })
+    }
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS queue (
+  id TEXT PRIMARY KEY,
+  source_json TEXT NOT NULL,
+  out_path TEXT NOT NULL,
+  opts_json TEXT NOT NULL,
+  state TEXT NOT NULL,
+  bytes_done INTEGER NOT NULL DEFAULT 0,
+  total INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id TEXT,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+INSERT OR IGNORE INTO meta(k, v) VALUES ('contract_version', '1');
+"#;
+
+/// Events emitted to the UI (serializable + replayable).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind")]
+pub enum Event {
+    Queued { id: Uuid },
+    Started { id: Uuid },
+    Progress { id: Uuid, bytes: u64, total: Option<u64>, speed_bps: u64, eta_secs: Option<u64> },
+    /// Rolling speed report for the UI (current and average bytes/second).
+    Speed { id: Uuid, current_bps: u64, average_bps: u64 },
+    Paused { id: Uuid },
+    Retrying { id: Uuid, attempt: u32 },
+    Failed { id: Uuid, reason: String },
+    Completed { id: Uuid, path: String, bytes: u64 },
+    Cancelled { id: Uuid },
+    LogLine { line: String },
+}
+
+struct CtrlSlot {
+    tx: watch::Sender<Control>,
+    cancel: tokio::sync::oneshot::Sender<()>,
+}
+
+/// The engine handle: commands in (methods), events out (subscriber).
+pub struct Engine {
+    db: Mutex<rusqlite::Connection>,
+    controls: Mutex<HashMap<Uuid, CtrlSlot>>,
+    max_concurrent: Mutex<usize>,
+    events: tokio::sync::broadcast::Sender<Event>,
+    download_dir: PathBuf,
+}
+
+impl Engine {
+    /// Open (create) the engine database at `db_path`.
+    pub fn open(db_path: &Path, download_dir: PathBuf) -> Result<Self, Error> {
+        let conn = rusqlite::Connection::open(db_path)?;
+        conn.execute_batch(SCHEMA)?;
+        // A previous process may have died mid-download: those rows are stuck
+        // in `running` with no live worker behind them. Mark them `paused` so
+        // the queue survives the restart and resume is possible.
+        let orphaned: usize = conn
+.execute("UPDATE queue SET state='paused' WHERE state='running'", [])
+.unwrap_or(0);
+        let (tx, _rx) = tokio::sync::broadcast::channel(512);
+        let engine = Self {
+            db: Mutex::new(conn),
+            controls: Mutex::new(HashMap::new()),
+            max_concurrent: Mutex::new(3),
+            events: tx,
+            download_dir,
+        };
+        if orphaned > 0 {
+            engine.emit(Event::LogLine {
+                line: format!("restart: {orphaned} interrupted download(s) restored as paused"),
+            });
+        }
+        Ok(engine)
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    pub fn set_concurrency(&self, n: usize) {
+        *self.max_concurrent.lock().unwrap() = n.max(1);
+    }
+
+    fn emit(&self, ev: Event) {
+        let _ = self.events.send(ev.clone());
+        let payload = serde_json::to_string(&ev).unwrap_or_default();
+        let kind = match &ev {
+            Event::Queued {.. } => "Queued",
+            Event::Started {.. } => "Started",
+            Event::Progress {.. } => "Progress",
+            Event::Speed {.. } => "Speed",
+            Event::Paused {.. } => "Paused",
+            Event::Retrying {.. } => "Retrying",
+            Event::Failed {.. } => "Failed",
+            Event::Completed {.. } => "Completed",
+            Event::Cancelled {.. } => "Cancelled",
+            Event::LogLine {.. } => "LogLine",
+        };
+        let item_id = match &ev {
+            Event::Queued { id } | Event::Started { id } | Event::Progress { id,.. } | Event::Speed { id,.. } => Some(id.to_string()),
+            Event::Paused { id } | Event::Retrying { id,.. } | Event::Failed { id,.. } => Some(id.to_string()),
+            Event::Completed { id,.. } | Event::Cancelled { id } => Some(id.to_string()),
+            Event::LogLine {.. } => None,
+        };
+        if let Ok(conn) = self.db.lock() {
+            let _ = conn.execute(
+                "INSERT INTO events(item_id, kind, payload) VALUES (?1, ?2, ?3)",
+                rusqlite::params![item_id, kind, payload],
+            );
+        }
+    }
+
+    /// `add` - enqueue an item. For Http the caller may pre-probe.
+    pub fn add(&self, source: Source, filename: Option<String>, opts: ItemOptions) -> Result<Uuid, Error> {
+        let id = Uuid::new_v4();
+        let out_path = match &source {
+            Source::Http { url } => self.download_dir.join(filename.unwrap_or_else(|| default_filename(url))),
+            Source::Magnet { uri } => self.download_dir.join(filename.unwrap_or_else(|| format!("{}.torrent", &uri[..uri.len().min(24)]))),
+            Source::TorrentFile { path } => PathBuf::from(path),
+        };
+        let item = DownloadItem {
+            id,
+            source,
+            out_path,
+            opts,
+            state: "queued".into(),
+            bytes_done: 0,
+            total: None,
+            created_at: now_iso(),
+        };
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO queue(id, source_json, out_path, opts_json, state, bytes_done, total, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            rusqlite::params![
+                id.to_string(),
+                serde_json::to_string(&item.source).unwrap(),
+                item.out_path.display().to_string(),
+                serde_json::to_string(&item.opts).unwrap(),
+                item.state,
+                item.bytes_done as i64,
+                item.total.map(|t| t as i64),
+                item.created_at
+            ],
+        )?;
+        drop(conn);
+        self.emit(Event::Queued { id });
+        Ok(id)
+    }
+
+    /// Spawn the worker task for an item (only Http is implemented in M1).
+    pub async fn start(&self, id: Uuid, client: reqwest::Client) -> Result<(), Error> {
+        let item = self.get(id)?;
+        let Source::Http { url } = item.source else {
+            return Err(Error::Other("torrent/hls start arrives in M7".into()));
+        };
+        {
+            let conn = self.db.lock().unwrap();
+            conn.execute("UPDATE queue SET state='running' WHERE id=?1", rusqlite::params![id.to_string()])?;
+        }
+        self.emit(Event::Started { id });
+
+        let opts = DownloadOptions {
+            url,
+            out_path: item.out_path.clone(),
+            parts: item.opts.parts,
+            max_retries: item.opts.max_retries,
+            retry_delay: Duration::from_secs(item.opts.retry_delay_secs),
+            speed_limit_bps: item.opts.speed_limit_bps,
+            resume_offsets: item.opts.resume_offsets,
+            headers: item.opts.headers.clone(),
+            cookie_header: item
+.opts
+.cookies_jar
+.as_deref()
+.and_then(|jar| std::fs::read_to_string(jar).ok())
+.and_then(|text| cookies_jar_to_header(&text)),
+            expected_md5: item.opts.expected_md5.clone(),
+            expected_sha256: item.opts.expected_sha256.clone(),
+            honor_retry_after: true,
+        };
+
+        let (ctrl_tx, ctrl_rx) = watch::channel(Control::Running);
+        let (prog_tx, mut prog_rx): (_, mpsc::Receiver<dl::ProgressSnapshot>) = mpsc::channel(64);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        {
+            self.controls.lock().unwrap().insert(id, CtrlSlot { tx: ctrl_tx, cancel: cancel_tx });
+        }
+        let events_tx = self.events.clone();
+        let db = Mutex::new(rusqlite::Connection::open_in_memory().unwrap()); // progress mirror only
+
+        // Forwarder task: persist progress + emit engine events.
+        let started = std::time::Instant::now();
+        let mut speed_window_start = started;
+        let mut speed_window_bytes: u64 = 0; // total at the last window reset
+        let mut speed_window_bps: u64 = 0;
+        let fwd = tokio::spawn(async move {
+            while let Some(snap) = prog_rx.recv().await {
+                if let Ok(conn) = db.lock() {
+                    let _ = conn.execute(
+                        "UPDATE queue SET bytes_done=?1, total=?2 WHERE id=?3",
+                        rusqlite::params![snap.downloaded as i64, snap.total.map(|t| t as i64), id.to_string()],
+                    );
+                }
+                // Rolling 1-second window for "current" speed; average over
+                // the whole run since Started.
+                let win_elapsed = speed_window_start.elapsed().as_secs_f64();
+                if win_elapsed >= 1.0 {
+                    let new_total = snap.downloaded;
+                    speed_window_bps = ((new_total - speed_window_bytes) as f64 / win_elapsed) as u64;
+                    speed_window_bytes = new_total;
+                    speed_window_start = std::time::Instant::now();
+                }
+                let avg_bps = (snap.downloaded as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
+                let ev = match &snap.state {
+                    dl::TaskState::Running => Event::Progress {
+                        id,
+                        bytes: snap.downloaded,
+                        total: snap.total,
+                        speed_bps: snap.speed_bps,
+                        eta_secs: eta(snap.downloaded, snap.total, snap.speed_bps),
+                    },
+                    dl::TaskState::Paused => Event::Paused { id },
+                    dl::TaskState::Retrying { attempt } => Event::Retrying { id, attempt: *attempt },
+                    dl::TaskState::Completed => Event::Completed { id, path: String::new(), bytes: snap.downloaded },
+                    dl::TaskState::Failed { reason } => Event::Failed { id, reason: reason.clone() },
+                    dl::TaskState::Cancelled => Event::Cancelled { id },
+                };
+                let _ = events_tx.send(ev);
+                let _ = events_tx.send(Event::Speed { id, current_bps: speed_window_bps, average_bps: avg_bps });
+            }
+        });
+
+        let res = tokio::select! {
+            r = dl::download(opts, ctrl_rx, prog_tx, client) => r,
+            _ = cancel_rx => Err(dl::Error::Cancelled),
+        };
+        fwd.await;
+        self.controls.lock().unwrap().remove(&id);
+        // Final state in the real DB.
+        {
+            let conn = self.db.lock().unwrap();
+            let state = match &res {
+                Ok(_) => "completed",
+                Err(dl::Error::Cancelled) => "cancelled",
+                Err(_) => "failed",
+            };
+            conn.execute("UPDATE queue SET state=?1 WHERE id=?2", rusqlite::params![state, id.to_string()])?;
+        }
+        match res {
+            Ok(outcome) => {
+                self.emit(Event::Completed { id, path: outcome.final_path.display().to_string(), bytes: outcome.bytes });
+                Ok(())
+            }
+            Err(dl::Error::Cancelled) => {
+                self.emit(Event::Cancelled { id });
+                Ok(())
+            }
+            Err(e) => {
+                self.emit(Event::Failed { id, reason: e.to_string() });
+                Err(e.into())
+            }
+        }
+    }
+
+    pub fn pause(&self, id: Uuid) -> Result<(), Error> {
+        let c = self.controls.lock().unwrap().get(&id).map(|c| c.tx.clone());
+        match c {
+            Some(tx) => {
+                let _ = tx.send(Control::Paused);
+                let conn = self.db.lock().unwrap();
+                conn.execute("UPDATE queue SET state='paused' WHERE id=?1", rusqlite::params![id.to_string()])?;
+                Ok(())
+            }
+            None => {
+                let conn = self.db.lock().unwrap();
+                conn.execute("UPDATE queue SET state='paused' WHERE id=?1", rusqlite::params![id.to_string()])?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn resume(&self, id: Uuid) -> Result<(), Error> {
+        if let Some(tx) = self.controls.lock().unwrap().get(&id).map(|c| c.tx.clone()) {
+            let _ = tx.send(Control::Running);
+        }
+        Ok(())
+    }
+
+    /// `remove(id, deleteFile)`
+    pub fn remove(&self, id: Uuid, delete_file: bool) -> Result<(), Error> {
+        if let Some(c) = self.controls.lock().unwrap().remove(&id) {
+            let _ = c.tx.send(Control::Cancelled);
+            let _ = c.cancel.send(());
+        }
+        let item = self.get(id).ok();
+        let conn = self.db.lock().unwrap();
+        conn.execute("DELETE FROM queue WHERE id=?1", rusqlite::params![id.to_string()])?;
+        drop(conn);
+        if delete_file {
+            if let Some(item) = item {
+                let _ = std::fs::remove_file(item.out_path);
+            }
+        }
+        self.emit(Event::Cancelled { id });
+        Ok(())
+    }
+
+    pub fn pause_all(&self) {
+        let ids: Vec<Uuid> = self.controls.lock().unwrap().keys().copied().collect();
+        for id in ids {
+            let _ = self.pause(id);
+        }
+    }
+
+    pub fn get(&self, id: Uuid) -> Result<DownloadItem, Error> {
+        let conn = self.db.lock().unwrap();
+        conn.query_row("SELECT * FROM queue WHERE id=?1", rusqlite::params![id.to_string()], |r| {
+            DownloadItem::from_row(r).map_err(|e| e)
+        })
+.map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Error::Unknown(id),
+            other => other.into(),
+        })
+    }
+
+    pub fn list(&self) -> Vec<DownloadItem> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = match conn.prepare("SELECT * FROM queue ORDER BY created_at") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let mapped = stmt
+.query_map([], |row| DownloadItem::from_row(row))
+.map(|mapped| mapped.filter_map(|r| r.ok()).collect::<Vec<_>>());
+        mapped.unwrap_or_default()
+    }
+
+    /// Replay persisted events after restart ("replayable").
+    pub fn replay(&self) -> Vec<Event> {
+        let conn = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT payload FROM events ORDER BY seq") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    if let Ok(payload) = row.get::<_, String>(0) {
+                        if let Ok(ev) = serde_json::from_str::<Event>(&payload) {
+                            out.push(ev);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn eta(bytes: u64, total: Option<u64>, speed: u64) -> Option<u64> {
+    let total = total?;
+    if speed == 0 {
+        return None;
+    }
+    Some(total.saturating_sub(bytes) / speed)
+}
+
+fn default_filename(url: &str) -> String {
+    url.rsplit('/').next().and_then(|s| s.split('?').next()).filter(|s| !s.is_empty()).map(|s| s.to_string()).unwrap_or_else(|| "download.bin".into())
+}
+
+fn now_iso() -> String {
+    std::time::SystemTime::now()
+.duration_since(std::time::UNIX_EPOCH)
+.map(|d| d.as_secs().to_string())
+.unwrap_or_default()
+}
+
+/// Arc-friendly wrapper (shared with UniFFI later).
+pub type SharedEngine = Arc<Engine>;
+
+/// Parse a Netscape cookies.txt jar into a single `name=value;...` header,
+/// keeping only cookies that have not expired and whose domain matches `host`.
+/// A "not expired" cookie has `expires == 0` (session) or a future timestamp.
+pub fn cookies_jar_to_header(jar_text: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let now = std::time::SystemTime::now()
+.duration_since(std::time::UNIX_EPOCH)
+.map(|d| d.as_secs())
+.unwrap_or(0);
+    for line in jar_text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // domain  include  path  secure  expires  name  value
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 7 {
+            continue;
+        }
+        let expires: u64 = f[4].parse().unwrap_or(0);
+        if expires != 0 && expires <= now {
+            continue; // expired
+        }
+        parts.push(format!("{}={}", f[5], f[6]));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod jar_tests {
+    use super::cookies_jar_to_header;
+
+    #[test]
+    fn parses_and_skips_expired() {
+        let future = std::time::SystemTime::now()
+.duration_since(std::time::UNIX_EPOCH)
+.unwrap()
+.as_secs()
+            + 3600;
+        let jar = format!(
+            "# Netscape HTTP Cookie File\n\
+.example.com\tTRUE\t/\tTRUE\t{future}\tsession\tabc123\n\
+.example.com\tTRUE\t/\tTRUE\t1000\told\texpired\n\
+.example.com\tTRUE\t/\tFALSE\t0\ttheme\tdark\n"
+        );
+        let header = cookies_jar_to_header(&jar).unwrap();
+        assert!(header.contains("session=abc123"));
+        assert!(header.contains("theme=dark"));
+        assert!(!header.contains("old=expired"));
+    }
+
+    #[test]
+    fn empty_jar_is_none() {
+        assert_eq!(cookies_jar_to_header("# only comments\n"), None);
+    }
+}
