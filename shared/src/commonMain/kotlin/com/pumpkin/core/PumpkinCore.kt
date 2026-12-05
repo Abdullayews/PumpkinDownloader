@@ -80,6 +80,9 @@ expect class PumpkinCore() {
     /** Remove every item in the given states ("" = all). */
     fun removeAll(states: String)
 
+    /** Cap live downloads (1..=8); extra starts park as queued. */
+    fun setConcurrency(n: Int)
+
     /** Finished-download history, newest first. */
     fun history(): List<HistoryRow>
 

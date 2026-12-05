@@ -127,3 +127,64 @@ fn migration_adds_fail_reason_column() {
     let item = engine.get(id).unwrap();
     assert_eq!(item.fail_reason, "");
 }
+
+#[test]
+fn concurrency_clamp_parks_extra_starts_as_queued() {
+    let dir = tempdir();
+    let db = dir.path().join("q.sqlite3");
+    let dl = dir.path().join("dl");
+    let engine = pumpkin_engine::SharedEngine::new(pumpkin_engine::Engine::open(&db, dl).unwrap());
+
+    // Two rows already "running" (simulated), limit 2 -> a third start parks.
+    let a = add_http(&engine, "https://example.com/a.bin");
+    let b = add_http(&engine, "https://example.com/b.bin");
+    let c = add_http(&engine, "https://example.com/c.bin");
+    set_state(&db, a, "running");
+    set_state(&db, b, "running");
+    engine.set_concurrency(2);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let engine2 = engine.clone();
+    rt.block_on(async move {
+        engine2.start(c, reqwest::Client::new()).await.unwrap();
+    });
+
+    let c_state = engine.list().into_iter().find(|it| it.id == c).map(|it| it.state).unwrap();
+    assert_eq!(c_state, "queued", "third start must park when limit=2 with 2 running");
+}
+
+#[test]
+fn peek_next_queued_respects_limit() {
+    let dir = tempdir();
+    let db = dir.path().join("q.sqlite3");
+    let dl = dir.path().join("dl");
+    let engine = Engine::open(&db, dl).unwrap();
+    let a = add_http(&engine, "https://example.com/a.bin");
+    let b = add_http(&engine, "https://example.com/b.bin");
+
+    // Nothing running: the oldest queued item is visible.
+    let a_str = a.to_string();
+    assert_eq!(engine.peek_next_queued(), Some(a_str));
+    set_state(&db, a, "running");
+    engine.set_concurrency(1);
+    // Saturated: nothing offered.
+    assert_eq!(engine.peek_next_queued(), None);
+    let _ = b;
+}
+
+#[test]
+fn part_offsets_math() {
+    use pumpkin_http::PartProgress;
+    // 3 parts over 3000 bytes: bases = [0,1000,2000].
+    let parts = vec![
+        PartProgress { index: 0, downloaded: 100, total: 1000 },
+        PartProgress { index: 1, downloaded: 200, total: 1000 },
+        PartProgress { index: 2, downloaded: 300, total: 1000 },
+    ];
+    let got = pumpkin_engine::part_offsets(&parts, 3, 3000);
+    assert_eq!(got, vec![100, 1200, 2300]);
+
+    // Single part: just its downloaded count.
+    let one = vec![PartProgress { index: 0, downloaded: 42, total: 0 }];
+    assert_eq!(pumpkin_engine::part_offsets(&one, 1, 0), vec![42]);
+}

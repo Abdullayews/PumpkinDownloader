@@ -110,8 +110,23 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeInit(
     spawn_event_pump(vm, cb_ref, rx);
 
     if GLOBAL.set(Global { rt, engine }).is_err() {
-        // Second call: keep the first instance.
+        // Second call: keep the first instance; nothing more to do.
+        return 0;
     }
+
+    // Auto-advance: when a worker finishes, the engine asks this layer to
+    // spawn the next queued item on the shared tokio runtime. The engine is
+    // static for the rest of the process life, so the transmute is sound.
+    let g = GLOBAL.get().expect("just set");
+    let engine: &'static Engine = unsafe { std::mem::transmute(&g.engine) };
+    engine.set_on_slot_free(Box::new(move |id| {
+        let g = GLOBAL.get().expect("nativeInit not called");
+        let cfg = g.engine.network();
+        let client = pumpkin_engine::build_client(&cfg).unwrap_or_else(|_| reqwest::Client::new());
+        g.rt.spawn(async move {
+            let _ = engine.start(id, client).await;
+        });
+    }));
     0
 }
 
@@ -240,16 +255,12 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativePauseAll(_env: JNIEnv,
     with_global(|g| g.engine.pause_all());
 }
 
-/// Resume every paused item at once.
+/// Resume every paused item at once: live workers get the Running control
+/// message, items with no worker behind them (restart orphans, queued) are
+/// spawned through the slot-free hook, which the start clamp keeps honest.
 #[no_mangle]
 pub extern "system" fn Java_com_pumpkin_core_Native_nativeResumeAll(_env: JNIEnv, _class: JClass) {
-    with_global(|g| {
-        for it in g.engine.list() {
-            if it.state == "paused" || it.state == "queued" {
-                let _ = g.engine.resume(it.id);
-            }
-        }
-    });
+    with_global(|g| g.engine.revive_orphaned());
 }
 
 /// Remove every item in the given state list ("running,paused,queued,..." or "" = all).
@@ -287,6 +298,32 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeClearHistory(_env: JNI
     with_global(|g| {
         let _ = g.engine.clear_history();
     });
+}
+
+/// Set how many downloads may run at once (1..=8); extra starts park as queued.
+#[no_mangle]
+pub extern "system" fn Java_com_pumpkin_core_Native_nativeSetConcurrency(_env: JNIEnv, _class: JClass, n: jint) {
+    with_global(|g| {
+        let n = if n < 1 { 1 } else { n as usize };
+        g.engine.set_concurrency(n);
+        // A raised limit may free slots right now: kick the promoter.
+        if let Some(next) = next_queued(&g.engine) {
+            let cfg = g.engine.network();
+            let client = pumpkin_engine::build_client(&cfg).unwrap_or_else(|_| reqwest::Client::new());
+            let engine: &'static Engine = unsafe { std::mem::transmute(&g.engine) };
+            g.rt.spawn(async move {
+                let _ = engine.start(next, client).await;
+            });
+        }
+    });
+}
+
+/// Oldest queued item id (if any).
+fn next_queued(engine: &Engine) -> Option<uuid::Uuid> {
+    let id = engine
+        .peek_next_queued()
+        .and_then(|s| uuid::Uuid::parse_str(&s).ok());
+    id
 }
 
 #[no_mangle]

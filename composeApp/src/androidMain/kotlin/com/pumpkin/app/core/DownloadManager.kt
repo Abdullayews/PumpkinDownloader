@@ -59,6 +59,7 @@ object DownloadManager {
             downloadDir = getExternalFilesDir(a).absolutePath,
         )
         applyNetworkConfig()
+        applyConcurrency()
         _items.value = core.list()
         _history.value = core.history()
         core.setEventListener { json -> handleEvent(json) }
@@ -84,9 +85,9 @@ object DownloadManager {
         core.setConfig(settings.userAgent, settings.proxy, settings.verifySsl)
     }
 
-    /** Engine concurrency is enforced by the queue; kept for future cores. */
+    /** Push the max-live-downloads cap into the Rust engine (1..=8). */
     fun applyConcurrency() {
-        // The Rust engine caps itself; nothing to push yet.
+        core.setConcurrency(settings.maxConcurrent)
     }
 
     /** Signal the theme changed (accent / mode / dynamic) without a restart. */

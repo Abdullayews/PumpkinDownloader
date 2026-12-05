@@ -211,11 +211,17 @@ pub struct Engine {
     events: tokio::sync::broadcast::Sender<Event>,
     download_dir: PathBuf,
     db_path: PathBuf,
+    /// Hook fired when a worker finishes and a queued item can start.
+    /// The FFI layer installs it so the spawn happens on its tokio runtime.
+    on_slot_free: Mutex<Option<Box<dyn Fn(Uuid) + Send + Sync>>>,
 }
 
 impl Engine {
     /// Open (create) the engine database at `db_path`.
     pub fn open(db_path: &Path, download_dir: PathBuf) -> Result<Self, Error> {
+        // Reqwest is built with rustls-no-provider: install `ring` once or
+        // every HTTPS request panics at client construction time.
+        dl::install_tls_provider();
         let conn = rusqlite::Connection::open(db_path)?;
         conn.execute_batch(SCHEMA)?;
         // Migration for databases created before fail_reason existed;
@@ -236,6 +242,7 @@ impl Engine {
             events: tx,
             download_dir,
             db_path: db_path.to_path_buf(),
+            on_slot_free: Mutex::new(None),
         };
         if orphaned > 0 {
             engine.emit(Event::LogLine {
@@ -261,6 +268,36 @@ impl Engine {
 
     pub fn set_concurrency(&self, n: usize) {
         *self.max_concurrent.lock().unwrap() = n.max(1);
+    }
+
+    /// Install the hook fired when a download finishes and the next queued
+    /// item should be spawned (used by the FFI layer to spawn on its runtime).
+    pub fn set_on_slot_free(&self, cb: Box<dyn Fn(Uuid) + Send + Sync + 'static>) {
+        *self.on_slot_free.lock().unwrap() = Some(cb);
+    }
+
+    /// Number of items currently in `running` state (live workers).
+    fn running_count(&self) -> usize {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM queue WHERE state='running'", [], |r| r.get::<_, i64>(0))
+            .map(|c| c.max(0) as usize)
+            .unwrap_or(0)
+    }
+
+    /// Oldest queued item id, but only while a concurrency slot is free.
+    pub fn peek_next_queued(&self) -> Option<String> {
+        if *self.max_concurrent.lock().unwrap() <= self.running_count() {
+            return None;
+        }
+        let conn = self.db.lock().ok()?;
+        conn.query_row(
+            "SELECT id FROM queue WHERE state='queued' ORDER BY created_at LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
     }
 
     fn emit(&self, ev: Event) {
@@ -345,6 +382,15 @@ impl Engine {
         let Source::Http { url } = item.source.clone() else {
             return Err(Error::Other("torrent/hls start arrives in M7".into()));
         };
+        // Concurrency clamp: too many live workers -> park as queued; the
+        // finisher below promotes it automatically when a slot frees up.
+        if *self.max_concurrent.lock().unwrap() <= self.running_count() {
+            let conn = self.db.lock().unwrap();
+            conn.execute("UPDATE queue SET state='queued' WHERE id=?1", rusqlite::params![id.to_string()])?;
+            drop(conn);
+            self.emit(Event::Queued { id });
+            return Ok(());
+        }
         // Snapshot for the history row written on completion/failure.
         let item_src_for_history = Some(url.clone());
         let out_path_name = item
@@ -396,6 +442,7 @@ impl Engine {
         let mut speed_window_start = started;
         let mut speed_window_bytes: u64 = 0; // total at the last window reset
         let mut speed_window_bps: u64 = 0;
+        let parts_n = item.opts.parts as u64;
         let fwd = tokio::spawn(async move {
             while let Some(snap) = prog_rx.recv().await {
                 if let Some(conn) = progress_db.as_ref() {
@@ -403,6 +450,17 @@ impl Engine {
                         "UPDATE queue SET bytes_done=?1, total=?2 WHERE id=?3",
                         rusqlite::params![snap.downloaded as i64, snap.total.map(|t| t as i64), id.to_string()],
                     );
+                    // Persist per-part offsets when the task pauses or dies:
+                    // the next `start` resumes each part exactly where it was.
+                    if matches!(snap.state, dl::TaskState::Paused | dl::TaskState::Failed {..} | dl::TaskState::Cancelled) {
+                        if let Some(size) = snap.total {
+                            let offsets = part_offsets(&snap.parts, parts_n, size);
+                            let _ = conn.execute(
+                                "UPDATE queue SET opts_json = json_set(opts_json, '$.resume_offsets', ?1) WHERE id=?2",
+                                rusqlite::params![serde_json::to_string(&offsets).unwrap_or_default(), id.to_string()],
+                            );
+                        }
+                    }
                 }
                 // Rolling 1-second window for "current" speed; average over
                 // the whole run since Started.
@@ -469,6 +527,7 @@ impl Engine {
         match res {
             Ok(outcome) => {
                 self.emit(Event::Completed { id, path: outcome.final_path.display().to_string(), bytes: outcome.bytes });
+                self.promote_queued();
                 Ok(())
             }
             Err(dl::Error::Cancelled) => {
@@ -477,7 +536,31 @@ impl Engine {
             }
             Err(e) => {
                 self.emit(Event::Failed { id, reason: e.to_string() });
+                self.promote_queued();
                 Err(e.into())
+            }
+        }
+    }
+
+    /// When a worker finished and a slot is free, mark the oldest queued
+    /// item as started-eligible. The actual worker spawn happens through the
+    /// `on_slot_free` hook (set by the FFI layer, which owns the runtime).
+    fn promote_queued(&self) {
+        if *self.max_concurrent.lock().unwrap() <= self.running_count() {
+            return; // still saturated
+        }
+        let next = {
+            let Ok(conn) = self.db.lock() else { return };
+            conn.query_row(
+                "SELECT id FROM queue WHERE state='queued' ORDER BY created_at LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        };
+        if let Some(id) = next.and_then(|s| Uuid::parse_str(&s).ok()) {
+            if let Some(cb) = self.on_slot_free.lock().unwrap().as_ref() {
+                cb(id);
             }
         }
     }
@@ -529,6 +612,40 @@ impl Engine {
         let ids: Vec<Uuid> = self.controls.lock().unwrap().keys().copied().collect();
         for id in ids {
             let _ = self.pause(id);
+        }
+    }
+
+    /// Resume every paused/queued item that has NO live worker behind it
+    /// (e.g. after a process restart) by firing the slot-free hook; items
+    /// with a live worker just get the Running control message.
+    pub fn revive_orphaned(&self) {
+        let ids: Vec<(Uuid, bool)> = {
+            let conn = match self.db.lock() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let mut stmt = match conn.prepare("SELECT id, state FROM queue WHERE state IN ('paused','queued')") {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map(|mapped| mapped.filter_map(|r| r.ok()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            rows.into_iter()
+                .filter_map(|(id, state)| {
+                    let id = Uuid::parse_str(&id).ok()?;
+                    let live = self.controls.lock().unwrap().contains_key(&id);
+                    Some((id, live || state == "queued"))
+                })
+                .collect()
+        };
+        for (id, live) in ids {
+            if live {
+                let _ = self.resume(id);
+            } else if let Some(cb) = self.on_slot_free.lock().unwrap().as_ref() {
+                cb(id);
+            }
         }
     }
 
@@ -608,6 +725,25 @@ fn eta(bytes: u64, total: Option<u64>, speed: u64) -> Option<u64> {
         return None;
     }
     Some(total.saturating_sub(bytes) / speed)
+}
+
+/// Absolute resume offset of every part: segment start + bytes already in that
+/// part. Mirrors the segmentation math in `pumpkin_http::part_worker` so a
+/// restarted download continues from the exact per-part position.
+pub fn part_offsets(parts: &[dl::PartProgress], parts_n: u64, size: u64) -> Vec<u64> {
+    if parts_n <= 1 {
+        return vec![parts.first().map(|p| p.downloaded).unwrap_or(0)];
+    }
+    let base = size / parts_n;
+    let mut out = vec![0u64; parts_n as usize];
+    for p in parts {
+        let idx = p.index as usize;
+        if idx < out.len() {
+            let seg_start = p.index as u64 * base;
+            out[idx] = seg_start + p.downloaded;
+        }
+    }
+    out
 }
 
 fn default_filename(url: &str) -> String {

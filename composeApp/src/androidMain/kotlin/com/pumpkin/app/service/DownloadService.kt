@@ -17,7 +17,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 
 /**
@@ -39,10 +38,17 @@ class DownloadService : Service() {
         goForeground(build())
         if (job == null) {
             job = scope.launch {
-                DownloadManager.items.collect {
-                    val live = it.any { row -> row.state == "running" || row.state == "queued" }
-                    if (!live) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
-                    else goForeground(build())
+                // Watch for idle (nothing running/queued) and re-render at a
+                // steady 1 Hz so the progress bar keeps moving even when no
+                // event arrives.
+                launch {
+                    DownloadManager.items.collect {
+                        val live = it.any { row -> row.state == "running" || row.state == "queued" }
+                        if (!live) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+                    }
+                }
+                while (true) {
+                    goForeground(build())
                     delay(1000)
                 }
             }
@@ -66,12 +72,19 @@ class DownloadService : Service() {
         val queued = rows.count { it.state == "queued" }
         val speed = active.sumOf { DownloadManager.speeds.value[it.id]?.first ?: 0L }
         val paused = rows.any { it.state == "paused" }
+        // Most-progressed file gets named in the body so the notification
+        // stays informative when several downloads run at once.
+        val headline = active.maxByOrNull { it.bytesDone }
         val b = NotificationCompat.Builder(this, Notifs.CH_PROGRESS)
             .setSmallIcon(R.drawable.ic_notif).setOngoing(true).setOnlyAlertOnce(true)
             .setContentIntent(Notifs.openApp(this))
             .setContentTitle(if (active.isEmpty()) "Pumpkin - waiting" else "Pumpkin - ${active.size} active")
             .setContentText(
-                listOfNotNull(fmtSpeed(speed).ifBlank { null }, if (queued > 0) "$queued queued" else null)
+                listOfNotNull(
+                    headline?.outPath?.substringAfterLast('/')?.takeIf { it.isNotEmpty() },
+                    fmtSpeed(speed).ifBlank { null },
+                    if (queued > 0) "$queued queued" else null,
+                )
                     .joinToString(" - ")
             )
         val known = active.filter { it.total != null && it.total!! > 0 }

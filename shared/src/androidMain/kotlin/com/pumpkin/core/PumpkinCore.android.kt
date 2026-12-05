@@ -87,6 +87,9 @@ actual class PumpkinCore actual constructor() {
     actual fun resumeAll() = Native.nativeResumeAll()
     actual fun removeAll(states: String) = Native.nativeRemoveAll(states)
 
+    /** Cap live downloads (1..=8); extra starts park as queued. */
+    actual fun setConcurrency(n: Int) = Native.nativeSetConcurrency(n.coerceIn(1, 8))
+
     actual fun setEventListener(listener: (String) -> Unit) {
         this.listener = listener
     }
@@ -116,6 +119,7 @@ object Native {
     external fun nativeRemoveAll(states: String)
     external fun nativeHistory(): String
     external fun nativeClearHistory()
+    external fun nativeSetConcurrency(n: Int)
 }
 
 /**

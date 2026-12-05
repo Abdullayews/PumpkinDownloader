@@ -94,7 +94,7 @@ fun SettingsScreen(modifier: Modifier) {
 
         // ------------------------------------------------------ Engine
         Section("Engine") {
-            SliderRow("Parallel downloads", s.maxConcurrent, 1..10, { "$it" }) { s.maxConcurrent = it; DownloadManager.applyConcurrency() }
+            SliderRow("Parallel downloads", s.maxConcurrent, 1..8, { "$it" }) { s.maxConcurrent = it; DownloadManager.applyConcurrency() }
             SliderRow("Connections per file", s.segments, 1..32, { "$it" }) { s.segments = it }
             SliderRow("Retry attempts", s.retries, 0..15, { if (it == 0) "unlimited" else "$it" }) { s.retries = it }
             SliderRow("Retry delay", s.retryDelay, 1..30, { "${it}s" }) { s.retryDelay = it }

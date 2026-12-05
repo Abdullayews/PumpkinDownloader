@@ -27,6 +27,13 @@ use tokio::time::sleep;
 /// Version reported in the default User-Agent header.
 pub const USER_AGENT: &str = concat!("pumpkin/", env!("CARGO_PKG_VERSION"));
 
+/// Install the rustls `ring` crypto provider once per process. Reqwest is
+/// built with `rustls-no-provider`, so without this the first TLS request
+/// (or even `Client::new()` in some builds) panics.
+pub fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Upper bound on simultaneous parts per download (the spec's "up to 32").
 pub const MAX_PARTS: u32 = 32;
 /// Default number of segments for a multi-part download.
