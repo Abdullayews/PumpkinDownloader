@@ -44,6 +44,10 @@ actual class PumpkinCore actual constructor() {
     actual fun resumeAll() = Unit
     actual fun removeAll(states: String) = Unit
 
+    actual fun history(): List<HistoryRow> = emptyList()
+
+    actual fun clearHistory() = Unit
+
     actual fun extractUrl(text: String): String {
         // Same recognition rules as the Rust implementation.
         val t = text.trim()

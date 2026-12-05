@@ -76,3 +76,54 @@ fn add_persists_and_lists() {
     let engine2 = Engine::open(&db, dir.path().join("dl")).unwrap();
     assert_eq!(engine2.list().len(), 1);
 }
+
+#[test]
+fn history_roundtrip_and_clear() {
+    let dir = tempdir();
+    let db = dir.path().join("q.sqlite3");
+    let dl = dir.path().join("dl");
+    let engine = Engine::open(&db, dl).unwrap();
+    let id = add_http(&engine, "https://example.com/file.zip");
+    assert!(engine.history().is_empty());
+
+    // Simulate a finished item: state + a direct history insert (as `start` would do).
+    set_state(&db, id, "completed");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO history(url, filename, bytes, state, finished_at) VALUES (?1,?2,?3,?4,?5)",
+        rusqlite::params!["https://example.com/file.zip", "file.zip", 2048, "completed", "1700000000"],
+    )
+    .unwrap();
+    let h = engine.history();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].url, "https://example.com/file.zip");
+    assert_eq!(h[0].bytes, 2048);
+    assert_eq!(h[0].state, "completed");
+
+    engine.clear_history().unwrap();
+    assert!(engine.history().is_empty());
+}
+
+#[test]
+fn migration_adds_fail_reason_column() {
+    let dir = tempdir();
+    let db = dir.path().join("q.sqlite3");
+    let dl = dir.path().join("dl");
+    // Session 1 with the OLD schema (no fail_reason).
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE queue (
+               id TEXT PRIMARY KEY, source_json TEXT NOT NULL, out_path TEXT NOT NULL,
+               opts_json TEXT NOT NULL, state TEXT NOT NULL, bytes_done INTEGER NOT NULL DEFAULT 0,
+               total INTEGER, created_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+    }
+    // Session 2: open() must migrate and not panic.
+    let engine = Engine::open(&db, dl).unwrap();
+    let id = add_http(&engine, "https://example.com/mig.bin");
+    let item = engine.get(id).unwrap();
+    assert_eq!(item.fail_reason, "");
+}

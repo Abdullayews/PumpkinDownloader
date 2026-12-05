@@ -9,6 +9,20 @@ data class DownloadRow(
     val bytesDone: Long,
     val total: Long?,
     val outPath: String,
+    val createdAt: Long = 0,
+    val failReason: String = "",
+    val url: String = "",
+)
+
+/**
+ * A finished download as kept in the history table.
+ */
+data class HistoryRow(
+    val url: String,
+    val filename: String,
+    val bytes: Long,
+    val state: String,
+    val finishedAt: Long,
 )
 
 /**
@@ -65,6 +79,12 @@ expect class PumpkinCore() {
 
     /** Remove every item in the given states ("" = all). */
     fun removeAll(states: String)
+
+    /** Finished-download history, newest first. */
+    fun history(): List<HistoryRow>
+
+    /** Delete every history row. */
+    fun clearHistory()
 
     /** Subscribe to the JSON event stream. */
     fun setEventListener(listener: (String) -> Unit)

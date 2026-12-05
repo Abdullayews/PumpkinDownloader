@@ -116,6 +116,9 @@ pub struct DownloadItem {
     pub bytes_done: u64,
     pub total: Option<u64>,
     pub created_at: String,
+    /// Last error message when state = failed ("" otherwise).
+    #[serde(default)]
+    pub fail_reason: String,
 }
 
 impl DownloadItem {
@@ -133,8 +136,19 @@ impl DownloadItem {
             bytes_done: row.get::<&str, i64>("bytes_done")? as u64,
             total: row.get::<&str, Option<i64>>("total")?.map(|v| v as u64),
             created_at: row.get("created_at")?,
+            fail_reason: row.get::<&str, Option<String>>("fail_reason")?.unwrap_or_default(),
         })
     }
+}
+
+/// An entry in the persistent history of finished downloads.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct HistoryEntry {
+    pub url: String,
+    pub filename: String,
+    pub bytes: u64,
+    pub state: String,
+    pub finished_at: String,
 }
 
 const SCHEMA: &str = r#"
@@ -146,13 +160,21 @@ CREATE TABLE IF NOT EXISTS queue (
   state TEXT NOT NULL,
   bytes_done INTEGER NOT NULL DEFAULT 0,
   total INTEGER,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  fail_reason TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   item_id TEXT,
   kind TEXT NOT NULL,
   payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS history (
+  url TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  state TEXT NOT NULL,
+  finished_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 INSERT OR IGNORE INTO meta(k, v) VALUES ('contract_version', '1');
@@ -188,6 +210,7 @@ pub struct Engine {
     network: Mutex<NetworkConfig>,
     events: tokio::sync::broadcast::Sender<Event>,
     download_dir: PathBuf,
+    db_path: PathBuf,
 }
 
 impl Engine {
@@ -195,6 +218,9 @@ impl Engine {
     pub fn open(db_path: &Path, download_dir: PathBuf) -> Result<Self, Error> {
         let conn = rusqlite::Connection::open(db_path)?;
         conn.execute_batch(SCHEMA)?;
+        // Migration for databases created before fail_reason existed;
+        // "duplicate column" on fresh databases is expected and ignored.
+        let _ = conn.execute("ALTER TABLE queue ADD COLUMN fail_reason TEXT NOT NULL DEFAULT ''", []);
         // A previous process may have died mid-download: those rows are stuck
         // in `running` with no live worker behind them. Mark them `paused` so
         // the queue survives the restart and resume is possible.
@@ -209,6 +235,7 @@ impl Engine {
             network: Mutex::new(NetworkConfig::default()),
             events: tx,
             download_dir,
+            db_path: db_path.to_path_buf(),
         };
         if orphaned > 0 {
             engine.emit(Event::LogLine {
@@ -282,10 +309,11 @@ impl Engine {
             bytes_done: 0,
             total: None,
             created_at: now_iso(),
+            fail_reason: String::new(),
         };
         let conn = self.db.lock().unwrap();
         conn.execute(
-            "INSERT INTO queue(id, source_json, out_path, opts_json, state, bytes_done, total, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO queue(id, source_json, out_path, opts_json, state, bytes_done, total, created_at, fail_reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             rusqlite::params![
                 id.to_string(),
                 serde_json::to_string(&item.source).unwrap(),
@@ -294,7 +322,8 @@ impl Engine {
                 item.state,
                 item.bytes_done as i64,
                 item.total.map(|t| t as i64),
-                item.created_at
+                item.created_at,
+                item.fail_reason
             ],
         )?;
         drop(conn);
@@ -313,12 +342,20 @@ impl Engine {
             build_client(&cfg)?
         };
         let item = self.get(id)?;
-        let Source::Http { url } = item.source else {
+        let Source::Http { url } = item.source.clone() else {
             return Err(Error::Other("torrent/hls start arrives in M7".into()));
         };
+        // Snapshot for the history row written on completion/failure.
+        let item_src_for_history = Some(url.clone());
+        let out_path_name = item
+            .out_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let final_bytes = item.bytes_done;
         {
             let conn = self.db.lock().unwrap();
-            conn.execute("UPDATE queue SET state='running' WHERE id=?1", rusqlite::params![id.to_string()])?;
+            conn.execute("UPDATE queue SET state='running', fail_reason='' WHERE id=?1", rusqlite::params![id.to_string()])?;
         }
         self.emit(Event::Started { id });
 
@@ -350,7 +387,9 @@ impl Engine {
             self.controls.lock().unwrap().insert(id, CtrlSlot { tx: ctrl_tx, cancel: cancel_tx });
         }
         let events_tx = self.events.clone();
-        let db = Mutex::new(rusqlite::Connection::open_in_memory().unwrap()); // progress mirror only
+        // Progress is persisted into the REAL queue database so the UI list
+        // and cross-process resume both see up-to-date byte counters.
+        let progress_db = rusqlite::Connection::open(&self.db_path).ok();
 
         // Forwarder task: persist progress + emit engine events.
         let started = std::time::Instant::now();
@@ -359,7 +398,7 @@ impl Engine {
         let mut speed_window_bps: u64 = 0;
         let fwd = tokio::spawn(async move {
             while let Some(snap) = prog_rx.recv().await {
-                if let Ok(conn) = db.lock() {
+                if let Some(conn) = progress_db.as_ref() {
                     let _ = conn.execute(
                         "UPDATE queue SET bytes_done=?1, total=?2 WHERE id=?3",
                         rusqlite::params![snap.downloaded as i64, snap.total.map(|t| t as i64), id.to_string()],
@@ -400,15 +439,32 @@ impl Engine {
         };
         fwd.await;
         self.controls.lock().unwrap().remove(&id);
-        // Final state in the real DB.
+        // Final state in the real DB (+ fail reason, + history row).
         {
             let conn = self.db.lock().unwrap();
-            let state = match &res {
-                Ok(_) => "completed",
-                Err(dl::Error::Cancelled) => "cancelled",
-                Err(_) => "failed",
+            let (state, reason) = match &res {
+                Ok(_) => ("completed", String::new()),
+                Err(dl::Error::Cancelled) => ("cancelled", String::new()),
+                Err(e) => ("failed", e.to_string()),
             };
-            conn.execute("UPDATE queue SET state=?1 WHERE id=?2", rusqlite::params![state, id.to_string()])?;
+            conn.execute(
+                "UPDATE queue SET state=?1, fail_reason=?2 WHERE id=?3",
+                rusqlite::params![state, reason, id.to_string()],
+            )?;
+            let source_url = match &item_src_for_history {
+                Some(u) => u.clone(),
+                None => String::new(),
+            };
+            let _ = conn.execute(
+                "INSERT INTO history(url, filename, bytes, state, finished_at) VALUES (?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    source_url,
+                    out_path_name,
+                    final_bytes as i64,
+                    state,
+                    now_iso()
+                ],
+            );
         }
         match res {
             Ok(outcome) => {
@@ -497,6 +553,34 @@ impl Engine {
 .query_map([], |row| DownloadItem::from_row(row))
 .map(|mapped| mapped.filter_map(|r| r.ok()).collect::<Vec<_>>());
         mapped.unwrap_or_default()
+    }
+
+    /// Finished-download history, newest first.
+    pub fn history(&self) -> Vec<HistoryEntry> {
+        let conn = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT url, filename, bytes, state, finished_at FROM history ORDER BY finished_at DESC") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let row = HistoryEntry {
+                        url: r.get(0).unwrap_or_default(),
+                        filename: r.get(1).unwrap_or_default(),
+                        bytes: r.get::<_, i64>(2).unwrap_or(0) as u64,
+                        state: r.get(3).unwrap_or_default(),
+                        finished_at: r.get(4).unwrap_or_default(),
+                    };
+                    out.push(row);
+                }
+            }
+        }
+        out
+    }
+
+    /// Delete every history row.
+    pub fn clear_history(&self) -> Result<(), Error> {
+        let conn = self.db.lock().unwrap();
+        conn.execute("DELETE FROM history", [])?;
+        Ok(())
     }
 
     /// Replay persisted events after restart ("replayable").

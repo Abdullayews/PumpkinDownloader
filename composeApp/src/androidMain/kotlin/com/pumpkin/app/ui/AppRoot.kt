@@ -3,6 +3,7 @@ package com.pumpkin.app.ui
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -34,7 +35,8 @@ fun AppRoot(
             NavigationBar {
                 NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Default.Download, null) }, label = { Text("Downloads") })
                 NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Default.Public, null) }, label = { Text("Browser") })
-                NavigationBarItem(tab == 2, { tab = 2 }, { Icon(Icons.Default.Settings, null) }, label = { Text("Settings") })
+                NavigationBarItem(tab == 2, { tab = 2 }, { Icon(Icons.Default.History, null) }, label = { Text("History") })
+                NavigationBarItem(tab == 3, { tab = 3 }, { Icon(Icons.Default.Settings, null) }, label = { Text("Settings") })
             }
         },
     ) { pad ->
@@ -42,6 +44,7 @@ fun AppRoot(
         when (tab) {
             0 -> DownloadsScreen(m, onAdd = { onOpenAdd("") })
             1 -> BrowserScreen(m, onDownload = { onOpenAdd(it) })
+            2 -> HistoryScreen(m)
             else -> SettingsScreen(m)
         }
     }
@@ -61,6 +64,15 @@ fun AppRoot(
                         md5 = opts.md5,
                         sha256 = opts.sha256,
                         cookieJar = opts.cookieJar,
+                    )
+                }
+                if (opts.scheduledAt > 0) {
+                    // Scheduled start: queue everything but leave it paused,
+                    // then let the alarm fire and resume when the time comes.
+                    com.pumpkin.app.core.DownloadManager.pauseAll()
+                    com.pumpkin.app.service.ScheduleReceiver.schedule(
+                        com.pumpkin.app.core.DownloadManager.app,
+                        opts.scheduledAt,
                     )
                 }
                 onPrefillConsumed()

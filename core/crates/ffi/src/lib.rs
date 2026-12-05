@@ -270,6 +270,25 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeRemoveAll(
     });
 }
 
+/// Finished-download history as a JSON array, newest first.
+#[no_mangle]
+pub extern "system" fn Java_com_pumpkin_core_Native_nativeHistory(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jstring {
+    let items = with_global(|g| g.engine.history());
+    let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+    env.new_string(json).unwrap().into_raw()
+}
+
+/// Delete every history row.
+#[no_mangle]
+pub extern "system" fn Java_com_pumpkin_core_Native_nativeClearHistory(_env: JNIEnv, _class: JClass) {
+    with_global(|g| {
+        let _ = g.engine.clear_history();
+    });
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_pumpkin_core_Native_nativeRemove(
     mut env: JNIEnv,

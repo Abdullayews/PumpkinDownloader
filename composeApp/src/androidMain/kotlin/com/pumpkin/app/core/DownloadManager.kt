@@ -44,6 +44,10 @@ object DownloadManager {
     private val _themeTick = MutableStateFlow(0)
     val themeTick: StateFlow<Int> = _themeTick
 
+    /** Finished-download history, newest first (reactive). */
+    private val _history = MutableStateFlow<List<com.pumpkin.core.HistoryRow>>(emptyList())
+    val history: StateFlow<List<com.pumpkin.core.HistoryRow>> = _history
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun init(a: Application) {
@@ -56,6 +60,7 @@ object DownloadManager {
         )
         applyNetworkConfig()
         _items.value = core.list()
+        _history.value = core.history()
         core.setEventListener { json -> handleEvent(json) }
         registerNetworkCallback()
         scope.launch {
@@ -140,7 +145,14 @@ object DownloadManager {
 
     fun refresh() {
         _items.value = core.list()
+        _history.value = core.history()
         if (!hasActive()) stopService()
+    }
+
+    /** Delete every history row and refresh. */
+    fun clearHistory() {
+        core.clearHistory()
+        _history.value = emptyList()
     }
 
     // -------------------------------------------------------------- events

@@ -1,6 +1,9 @@
 package com.pumpkin.app.ui
 
 import android.content.Intent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -46,6 +49,7 @@ fun DownloadsScreen(modifier: Modifier, onAdd: () -> Unit) {
     var sort by remember { mutableStateOf("Newest") }
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
+    var detailsFor by remember { mutableStateOf<DownloadRow?>(null) }
 
     val shown = items
         .filter {
@@ -136,38 +140,61 @@ fun DownloadsScreen(modifier: Modifier, onAdd: () -> Unit) {
                     contentPadding = PaddingValues(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(shown, key = { it.id }) { ItemCard(it, speeds[it.id]) }
+                    items(shown, key = { it.id }) { row ->
+                        ItemCard(
+                            row,
+                            speeds[row.id],
+                            onOpenDetails = { detailsFor = row },
+                        )
+                    }
                 }
             }
         }
     }
+
+    detailsFor?.let { row ->
+        DetailsSheet(
+            row = row,
+            onDismiss = { detailsFor = null },
+            onRetry = { id -> DownloadManager.resume(id) },
+        )
+    }
 }
 
 private fun comparatorFor(sort: String): Comparator<DownloadRow> = when (sort) {
-    "Oldest" -> compareBy { it.id } // insertion order proxy (stable)
+    "Oldest" -> compareBy { it.createdAt }
+    "Newest" -> compareByDescending { it.createdAt }
     "Largest" -> compareByDescending { it.total ?: it.bytesDone }
     "Smallest" -> compareBy { it.total ?: it.bytesDone }
     "Name" -> compareBy { it.outPath.substringAfterLast('/').lowercase() }
-    else -> compareByDescending { it.bytesDone }
+    else -> compareByDescending { it.createdAt }
 }
 
 @Composable
-private fun ItemCard(row: DownloadRow, speed: Pair<Long, Long>?) {
+private fun ItemCard(row: DownloadRow, speed: Pair<Long, Long>?, onOpenDetails: () -> Unit) {
     val ctx = LocalContext.current
     val name = row.outPath.substringAfterLast('/').ifEmpty { row.id.take(8) }
-    val progress = if (row.total != null && row.total!! > 0) row.bytesDone.toFloat() / row.total!! else null
+    val target = if (row.total != null && row.total!! > 0) row.bytesDone.toFloat() / row.total!! else null
+    // Animated progress: smooths the 250 ms engine snapshots into a fluid bar.
+    val progress by animateFloatAsState(
+        targetValue = (target ?: 0f).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 400, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+        label = "progress",
+    )
 
-    Card(Modifier.fillMaxWidth()) {
+    Card(Modifier.fillMaxWidth().clickable(onClick = onOpenDetails)) {
         Column(Modifier.padding(12.dp)) {
             Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
             Text(
-                stateLabel(row.state),
+                stateLabel(row.state) + if (row.state == "failed" && row.failReason.isNotBlank()) " - ${row.failReason}" else "",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             if (row.state != "completed") {
                 Box(Modifier.padding(vertical = 8.dp)) {
-                    if (progress != null) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                    if (target != null) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
                     else LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
             }

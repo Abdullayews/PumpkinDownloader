@@ -46,11 +46,35 @@ actual class PumpkinCore actual constructor() {
                     bytesDone = o.optLong("bytes_done", 0),
                     total = total,
                     outPath = o.optString("out_path", ""),
+                    createdAt = o.optLong("created_at", 0),
+                    failReason = o.optString("fail_reason", ""),
+                    url = o.optJSONObject("source")?.optString("url")?.takeIf { it.isNotEmpty() } ?: "",
                 )
             )
         }
         return rows
     }
+
+    actual fun history(): List<HistoryRow> {
+        val json = Native.nativeHistory()
+        val rows = mutableListOf<HistoryRow>()
+        val arr = JSONArray(json)
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            rows.add(
+                HistoryRow(
+                    url = o.optString("url", ""),
+                    filename = o.optString("filename", ""),
+                    bytes = o.optLong("bytes", 0),
+                    state = o.optString("state", ""),
+                    finishedAt = o.optLong("finished_at", 0),
+                )
+            )
+        }
+        return rows
+    }
+
+    actual fun clearHistory() = Native.nativeClearHistory()
 
     actual fun extractUrl(text: String): String = Native.nativeExtractUrl(text)
 
@@ -90,6 +114,8 @@ object Native {
     external fun nativePauseAll()
     external fun nativeResumeAll()
     external fun nativeRemoveAll(states: String)
+    external fun nativeHistory(): String
+    external fun nativeClearHistory()
 }
 
 /**
