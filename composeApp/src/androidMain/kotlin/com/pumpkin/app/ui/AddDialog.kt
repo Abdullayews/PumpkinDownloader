@@ -77,9 +77,18 @@ fun AddDialog(
     val single = urls.singleOrNull()
 
     // Probe the single URL so the user sees size/resumability before starting.
+    // Magnets, .torrent files and .m3u8 playlists skip the HTTP probe.
     LaunchedEffect(single) {
         info = ""
         if (single == null) return@LaunchedEffect
+        if (com.pumpkin.app.util.Links.isDirectSource(single)) {
+            info = when {
+                single.startsWith("magnet:", true) -> "Magnet link - the torrent engine will resolve metadata"
+                single.endsWith(".torrent", true) -> "Torrent file - the torrent engine will read it"
+                else -> "HLS playlist - segments will be joined into one file"
+            }
+            return@LaunchedEffect
+        }
         delay(400)
         info = "Analysing..."
         info = withContext(Dispatchers.IO) {

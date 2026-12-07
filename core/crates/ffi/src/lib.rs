@@ -113,6 +113,9 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeInit(
         // Second call: keep the first instance; nothing more to do.
         return 0;
     }
+    // Share the runtime handle so sync engine commands (pause/resume of
+    // torrent items) can spawn async work onto the same runtime.
+    GLOBAL.get().unwrap().engine.set_runtime_handle(GLOBAL.get().unwrap().rt.handle().clone());
 
     // Auto-advance: when a worker finishes, the engine asks this layer to
     // spawn the next queued item on the shared tokio runtime. The engine is
@@ -177,7 +180,18 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeAdd(
         cookies_jar: jar,
         ..Default::default()
     };
-    let res = with_global(|g| g.engine.add(Source::Http { url }, filename, opts));
+    // Universal add: magnet links, .torrent file paths and .m3u8 playlist
+    // URLs are recognized from the input itself; everything else is HTTP.
+    let source = if url.starts_with("magnet:") {
+        Source::Magnet { uri: url }
+    } else if url.to_lowercase().ends_with(".torrent") {
+        Source::TorrentFile { path: url }
+    } else if url.to_lowercase().contains(".m3u8") {
+        Source::Hls { url, variant: None, audio_variant: None }
+    } else {
+        Source::Http { url }
+    };
+    let res = with_global(|g| g.engine.add(source, filename, opts));
     match res {
         Ok(id) => env.new_string(id.to_string()).unwrap().into_raw(),
         Err(_) => env.new_string("").unwrap().into_raw(),
@@ -372,4 +386,25 @@ pub extern "system" fn Java_com_pumpkin_core_Native_nativeProbe(
         })
     });
     env.new_string(out).unwrap().into_raw()
+}
+
+/// Full backup (queue + history) as one JSON document.
+#[no_mangle]
+pub extern "system" fn Java_com_pumpkin_core_Native_nativeExportBackup(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jstring {
+    let json = with_global(|g| g.engine.export_backup().unwrap_or_default());
+    env.new_string(json).unwrap().into_raw()
+}
+
+/// Restore a backup document; returns the number of queue rows restored.
+#[no_mangle]
+pub extern "system" fn Java_com_pumpkin_core_Native_nativeImportBackup(
+    mut env: JNIEnv,
+    _class: JClass,
+    json: JString,
+) -> jni::sys::jint {
+    let json: String = env.get_string(&json).unwrap().into();
+    with_global(|g| g.engine.import_backup(&json).unwrap_or(0) as jint)
 }

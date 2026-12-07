@@ -83,6 +83,12 @@ expect class PumpkinCore() {
     /** Cap live downloads (1..=8); extra starts park as queued. */
     fun setConcurrency(n: Int)
 
+    /** Full backup (queue + history) as one JSON document. */
+    fun exportBackup(): String
+
+    /** Restore a backup document; returns the number of restored rows. */
+    fun importBackup(json: String): Int
+
     /** Finished-download history, newest first. */
     fun history(): List<HistoryRow>
 

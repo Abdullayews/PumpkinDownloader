@@ -14,6 +14,9 @@ uuid = { workspace = true }
 rusqlite = { workspace = true }
 pumpkin-http = { path = "../http" }
 reqwest = { workspace = true }
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
+aes = "=0.8.4"
+cbc = { version = "=0.1.2", features = ["alloc"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

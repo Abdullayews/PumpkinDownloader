@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -17,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -82,9 +85,12 @@ private fun SliderRow(label: String, value: Int, range: IntRange, format: (Int) 
 @Composable
 fun SettingsScreen(modifier: Modifier) {
     val s = DownloadManager.settings
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     var proxyDialog by remember { mutableStateOf(false) }
     var uaDialog by remember { mutableStateOf(false) }
     var aboutDialog by remember { mutableStateOf(false) }
+    var restoreDialog by remember { mutableStateOf(false) }
+    var msgBackup by remember { mutableStateOf("") }
 
     Column(
         modifier.verticalScroll(rememberScrollState()).padding(16.dp),
@@ -187,6 +193,33 @@ fun SettingsScreen(modifier: Modifier) {
             SwitchRow("Keep download history", s.historyLog) { s.historyLog = it }
         }
 
+        // ------------------------------------------------- Backup
+        Section("Backup and restore") {
+            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = {
+                    msgBackup = "Exporting..."
+                    scope.launch(Dispatchers.IO) {
+                        val dir = java.io.File(
+                            android.os.Environment.getExternalStoragePublicDirectory(
+                                android.os.Environment.DIRECTORY_DOWNLOADS
+                            ), "Pumpkin"
+                        )
+                        dir.mkdirs()
+                        val f = java.io.File(dir, "pumpkin-backup-${System.currentTimeMillis()}.json")
+                        val ok = DownloadManager.exportBackupTo(f.absolutePath) > 0
+                        msgBackup = if (ok) "Backup saved to ${f.name}" else "Export failed"
+                    }
+                }, Modifier.weight(1f)) { Text("Export backup") }
+                Button(onClick = { restoreDialog = true }, Modifier.weight(1f)) { Text("Restore") }
+            }
+            Text(
+                "One file with the queue and history. Restored items are paused.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (msgBackup.isNotBlank()) Text(msgBackup, style = MaterialTheme.typography.bodySmall)
+        }
+
         // ------------------------------------------------------ About
         Section("About") {
             Row(
@@ -202,6 +235,22 @@ fun SettingsScreen(modifier: Modifier) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+
+    if (restoreDialog) {
+        TextFieldDialog(
+            title = "Restore backup",
+            label = "Path to pumpkin-backup .json file",
+            initial = "",
+            onDismiss = { restoreDialog = false },
+            onConfirm = { path ->
+                restoreDialog = false
+                scope.launch(Dispatchers.IO) {
+                    val n = DownloadManager.importBackupFrom(path)
+                    msgBackup = if (n > 0) "Restored $n items (paused)" else "Restore failed"
+                }
+            },
+        )
     }
 
     if (proxyDialog) {

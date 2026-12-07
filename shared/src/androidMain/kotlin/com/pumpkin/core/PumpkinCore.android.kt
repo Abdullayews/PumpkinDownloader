@@ -90,6 +90,12 @@ actual class PumpkinCore actual constructor() {
     /** Cap live downloads (1..=8); extra starts park as queued. */
     actual fun setConcurrency(n: Int) = Native.nativeSetConcurrency(n.coerceIn(1, 8))
 
+    /** Full backup (queue + history) as one JSON document. */
+    actual fun exportBackup(): String = Native.nativeExportBackup()
+
+    /** Restore a backup document; returns the number of restored rows. */
+    actual fun importBackup(json: String): Int = Native.nativeImportBackup(json)
+
     actual fun setEventListener(listener: (String) -> Unit) {
         this.listener = listener
     }
@@ -120,6 +126,8 @@ object Native {
     external fun nativeHistory(): String
     external fun nativeClearHistory()
     external fun nativeSetConcurrency(n: Int)
+    external fun nativeExportBackup(): String
+    external fun nativeImportBackup(json: String): Int
 }
 
 /**

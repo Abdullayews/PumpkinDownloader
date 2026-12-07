@@ -44,6 +44,8 @@ actual class PumpkinCore actual constructor() {
     actual fun resumeAll() = Unit
     actual fun removeAll(states: String) = Unit
     actual fun setConcurrency(n: Int) = Unit
+    actual fun exportBackup(): String = ""
+    actual fun importBackup(json: String): Int = 0
 
     actual fun history(): List<HistoryRow> = emptyList()
 

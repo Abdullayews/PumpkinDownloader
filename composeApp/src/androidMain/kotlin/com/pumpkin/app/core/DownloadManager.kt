@@ -118,6 +118,24 @@ object DownloadManager {
         return id.ifEmpty { null }
     }
 
+    /** Write the full backup document to a file; returns bytes written. */
+    fun exportBackupTo(path: String): Int {
+        val json = core.exportBackup()
+        return runCatching {
+            java.io.File(path).writeText(json)
+            json.length
+        }.getOrDefault(0)
+    }
+
+    /** Restore from a backup file; returns the number of rows restored. */
+    fun importBackupFrom(path: String): Int =
+        runCatching {
+            val json = java.io.File(path).readText()
+            val n = core.importBackup(json)
+            refresh()
+            n
+        }.getOrDefault(0)
+
     fun startIfAllowed(id: String) {
         if (!networkAllowed()) return
         core.start(id)

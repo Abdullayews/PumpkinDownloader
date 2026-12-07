@@ -5,6 +5,9 @@
 //! the queue survives process death and replays after restart.
 
 use std::collections::HashMap;
+
+pub mod torrent;
+pub mod hls;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -61,13 +64,16 @@ pub enum Error {
     Other(String),
 }
 
-/// What can be queued (M1: Http; later Torrent/HlsDash/Magnet).
+/// What can be queued (M1: Http; M7: Magnet/TorrentFile/Hls).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind")]
 pub enum Source {
     Http { url: String },
     Magnet { uri: String },
     TorrentFile { path: String },
+    /// HLS playlist URL; `variant` picks the master-playlist entry (index) and
+    /// `audio_variant` the audio track, when the master lists separate ones.
+    Hls { url: String, variant: Option<u32>, audio_variant: Option<u32> },
 }
 
 /// Per-item settings for the `add` command plus engine features.
@@ -86,6 +92,9 @@ pub struct ItemOptions {
     /// Netscape cookie-jar file applied to this item's requests (login-gated
     /// content). Used by the download layer from P2 on.
     pub cookies_jar: Option<String>,
+    /// Torrent only: file indices to download (None = all files).
+    #[serde(default)]
+    pub only_files: Option<Vec<usize>>,
 }
 
 impl Default for ItemOptions {
@@ -101,6 +110,7 @@ impl Default for ItemOptions {
             resume_offsets: None,
             mirrors: Vec::new(),
             cookies_jar: None,
+            only_files: None,
         }
     }
 }
@@ -211,9 +221,17 @@ pub struct Engine {
     events: tokio::sync::broadcast::Sender<Event>,
     download_dir: PathBuf,
     db_path: PathBuf,
-    /// Hook fired when a worker finishes and a queued item can start.
-    /// The FFI layer installs it so the spawn happens on its tokio runtime.
+    /// Hook fired when a worker finishes and the next queued item should be
+    /// spawned (set by the FFI layer, which owns the runtime).
     on_slot_free: Mutex<Option<Box<dyn Fn(Uuid) + Send + Sync>>>,
+    /// librqbit session, created lazily on the engine runtime (async init).
+    /// Torrent items are handled through this instead of pumpkin-http.
+    torrent: Mutex<Option<Arc<librqbit::Session>>>,
+    /// info_hash -> item id, so torrent state polling can map back to rows.
+    torrent_ids: Mutex<HashMap<String, Uuid>>,
+    /// Runtime handle installed by the FFI so sync command methods can
+    /// spawn async torrent work (pause/resume) onto the shared runtime.
+    rt: Mutex<Option<tokio::runtime::Handle>>,
 }
 
 impl Engine {
@@ -243,6 +261,9 @@ impl Engine {
             download_dir,
             db_path: db_path.to_path_buf(),
             on_slot_free: Mutex::new(None),
+            torrent: Mutex::new(None),
+            torrent_ids: Mutex::new(HashMap::new()),
+            rt: Mutex::new(None),
         };
         if orphaned > 0 {
             engine.emit(Event::LogLine {
@@ -268,6 +289,21 @@ impl Engine {
 
     pub fn set_concurrency(&self, n: usize) {
         *self.max_concurrent.lock().unwrap() = n.max(1);
+    }
+
+    /// Install the shared tokio runtime handle (FFI does this after init).
+    pub fn set_runtime_handle(&self, h: tokio::runtime::Handle) {
+        *self.rt.lock().unwrap() = Some(h);
+    }
+
+    /// Run a small async engine future on the shared runtime, detached.
+    fn spawn_on_runtime<F>(&self, f: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Some(h) = self.rt.lock().unwrap().as_ref() {
+            h.spawn(f);
+        }
     }
 
     /// Install the hook fired when a download finishes and the next queued
@@ -336,6 +372,7 @@ impl Engine {
             Source::Http { url } => self.download_dir.join(filename.unwrap_or_else(|| default_filename(url))),
             Source::Magnet { uri } => self.download_dir.join(filename.unwrap_or_else(|| format!("{}.torrent", &uri[..uri.len().min(24)]))),
             Source::TorrentFile { path } => PathBuf::from(path),
+            Source::Hls { url, .. } => self.download_dir.join(filename.unwrap_or_else(|| default_filename(url)).trim_end_matches(".m3u8").to_string() + ".ts"),
         };
         let item = DownloadItem {
             id,
@@ -379,9 +416,6 @@ impl Engine {
             build_client(&cfg)?
         };
         let item = self.get(id)?;
-        let Source::Http { url } = item.source.clone() else {
-            return Err(Error::Other("torrent/hls start arrives in M7".into()));
-        };
         // Concurrency clamp: too many live workers -> park as queued; the
         // finisher below promotes it automatically when a slot frees up.
         if *self.max_concurrent.lock().unwrap() <= self.running_count() {
@@ -391,6 +425,27 @@ impl Engine {
             self.emit(Event::Queued { id });
             return Ok(());
         }
+        // Route by source type: torrents/magnets to the librqbit session,
+        // HLS playlists to the segment downloader, plain HTTP to pumpkin-http.
+        match item.source.clone() {
+            Source::Http { url } => self.start_http(id, item, url, client).await,
+            Source::Magnet { .. } | Source::TorrentFile { .. } => {
+                self.start_torrent(id, item, String::new(), client).await
+            }
+            Source::Hls { url, variant, audio_variant } => {
+                self.start_hls(id, item, url, variant, audio_variant, client).await
+            }
+        }
+    }
+
+    /// Plain HTTP(S) segmented download through pumpkin-http.
+    async fn start_http(
+        &self,
+        id: Uuid,
+        item: DownloadItem,
+        url: String,
+        client: reqwest::Client,
+    ) -> Result<(), Error> {
         // Snapshot for the history row written on completion/failure.
         let item_src_for_history = Some(url.clone());
         let out_path_name = item
@@ -575,8 +630,16 @@ impl Engine {
                 Ok(())
             }
             None => {
+                // No live HTTP worker: either a torrent (session handles it
+                // asynchronously) or an orphaned row; DB state moves anyway.
                 let conn = self.db.lock().unwrap();
                 conn.execute("UPDATE queue SET state='paused' WHERE id=?1", rusqlite::params![id.to_string()])?;
+                drop(conn);
+                let eng = self as *const Engine as usize; // self-ref is fine: engine outlives runtime tasks
+                self.spawn_on_runtime(async move {
+                    let e = unsafe { &*(eng as *const Engine) };
+                    let _ = e.pause_torrent(id).await;
+                });
                 Ok(())
             }
         }
@@ -585,7 +648,15 @@ impl Engine {
     pub fn resume(&self, id: Uuid) -> Result<(), Error> {
         if let Some(tx) = self.controls.lock().unwrap().get(&id).map(|c| c.tx.clone()) {
             let _ = tx.send(Control::Running);
+            return Ok(());
         }
+        // No live HTTP worker: torrent items resume on the session; orphans
+        // are re-spawned through the slot-free hook by the FFI resume path.
+        let eng = self as *const Engine as usize;
+        self.spawn_on_runtime(async move {
+            let e = unsafe { &*(eng as *const Engine) };
+            let _ = e.resume_torrent(id).await;
+        });
         Ok(())
     }
 
@@ -596,6 +667,13 @@ impl Engine {
             let _ = c.cancel.send(());
         }
         let item = self.get(id).ok();
+        // Torrent items are paused in the session (librqbit has no public
+        // removal API); files stay unless delete_file is set.
+        let eng = self as *const Engine as usize;
+        self.spawn_on_runtime(async move {
+            let e = unsafe { &*(eng as *const Engine) };
+            let _ = e.pause_torrent(id).await;
+        });
         let conn = self.db.lock().unwrap();
         conn.execute("DELETE FROM queue WHERE id=?1", rusqlite::params![id.to_string()])?;
         drop(conn);
@@ -750,7 +828,7 @@ fn default_filename(url: &str) -> String {
     url.rsplit('/').next().and_then(|s| s.split('?').next()).filter(|s| !s.is_empty()).map(|s| s.to_string()).unwrap_or_else(|| "download.bin".into())
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     std::time::SystemTime::now()
 .duration_since(std::time::UNIX_EPOCH)
 .map(|d| d.as_secs().to_string())
@@ -818,5 +896,112 @@ mod jar_tests {
     #[test]
     fn empty_jar_is_none() {
         assert_eq!(cookies_jar_to_header("# only comments\n"), None);
+    }
+}
+
+impl Engine {
+    /// Full backup: every queue row and every history row as one JSON
+    /// document (Maglev's "one backup file" rule; no secrets inside).
+    pub fn export_backup(&self) -> Result<String, Error> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, source_json, out_path, opts_json, state, bytes_done, total, created_at, fail_reason FROM queue")?;
+        let queue: Vec<serde_json::Value> = stmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "source": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(1)?).unwrap_or(serde_json::Value::Null),
+                    "out_path": r.get::<_, String>(2)?,
+                    "opts": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(3)?).unwrap_or(serde_json::Value::Null),
+                    "state": r.get::<_, String>(4)?,
+                    "bytes_done": r.get::<_, i64>(5)?,
+                    "total": r.get::<_, Option<i64>>(6)?,
+                    "created_at": r.get::<_, String>(7)?,
+                    "fail_reason": r.get::<_, String>(8)?,
+                }))
+            })?
+            .filter_map(|v| v.ok())
+            .collect();
+        let mut hstmt = conn.prepare("SELECT url, filename, bytes, state, finished_at FROM history")?;
+        let history: Vec<serde_json::Value> = hstmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "url": r.get::<_, String>(0)?,
+                    "filename": r.get::<_, String>(1)?,
+                    "bytes": r.get::<_, i64>(2)?,
+                    "state": r.get::<_, String>(3)?,
+                    "finished_at": r.get::<_, String>(4)?,
+                }))
+            })?
+            .filter_map(|v| v.ok())
+            .collect();
+        drop(stmt);
+        drop(hstmt);
+        drop(conn);
+        let doc = serde_json::json!({
+            "format": "pumpkin-backup",
+            "version": 1,
+            "queue": queue,
+            "history": history,
+        });
+        serde_json::to_string_pretty(&doc).map_err(|e| Error::Other(e.to_string()))
+    }
+
+    /// Restore rows from a backup document produced by `export_backup`.
+    /// Non-running states are re-queued as paused so nothing starts racing
+    /// the current queue; the caller can resume them explicitly.
+    pub fn import_backup(&self, json: &str) -> Result<usize, Error> {
+        let doc: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| Error::Other(format!("backup parse: {e}")))?;
+        if doc.get("format").and_then(|v| v.as_str()) != Some("pumpkin-backup") {
+            return Err(Error::Other("not a pumpkin backup file".into()));
+        }
+        let mut restored = 0usize;
+        let conn = self.db.lock().unwrap();
+        if let Some(list) = doc.get("queue").and_then(|v| v.as_array()) {
+            for row in list {
+                let id = row.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                if id.is_empty() {
+                    continue;
+                }
+                let source = row
+                    .get("source")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| r#""kind":"Http","url":""#.into());
+                let state = match row.get("state").and_then(|v| v.as_str()) {
+                    Some("completed") => "completed".to_string(),
+                    _ => "paused".to_string(), // restored items never auto-run
+                };
+                conn.execute(
+                    "INSERT OR REPLACE INTO queue(id, source_json, out_path, opts_json, state, bytes_done, total, created_at, fail_reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    rusqlite::params![
+                        id,
+                        source,
+                        row.get("out_path").and_then(|v| v.as_str()).unwrap_or_default(),
+                        row.get("opts").map(|v| v.to_string()).unwrap_or_else(|| "{}".into()),
+                        state,
+                        row.get("bytes_done").and_then(|v| v.as_i64()).unwrap_or(0),
+                        row.get("total").and_then(|v| v.as_i64()),
+                        row.get("created_at").and_then(|v| v.as_str()).unwrap_or_default(),
+                        row.get("fail_reason").and_then(|v| v.as_str()).unwrap_or_default(),
+                    ],
+                )?;
+                restored += 1;
+            }
+        }
+        if let Some(list) = doc.get("history").and_then(|v| v.as_array()) {
+            for row in list {
+                conn.execute(
+                    "INSERT OR IGNORE INTO history(url, filename, bytes, state, finished_at) VALUES (?1,?2,?3,?4,?5)",
+                    rusqlite::params![
+                        row.get("url").and_then(|v| v.as_str()).unwrap_or_default(),
+                        row.get("filename").and_then(|v| v.as_str()).unwrap_or_default(),
+                        row.get("bytes").and_then(|v| v.as_i64()).unwrap_or(0),
+                        row.get("state").and_then(|v| v.as_str()).unwrap_or("completed"),
+                        row.get("finished_at").and_then(|v| v.as_str()).unwrap_or_default(),
+                    ],
+                )?;
+            }
+        }
+        Ok(restored)
     }
 }

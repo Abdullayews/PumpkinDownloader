@@ -18,8 +18,16 @@ object Links {
         "vk.com", "rumble.com", "odysee.com", "mixcloud.com", "9gag.com",
     )
 
-    fun extract(text: String): List<String> =
-        urlRe.findAll(text).map { it.value.trimEnd('.', ',', ')', ';') }.distinct().toList()
+    fun extract(text: String): List<String> {
+        val web = urlRe.findAll(text).map { it.value.trimEnd('.', ',', ')', ';') }.toList()
+        val magnets = Regex("""magnet:\?xt=[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+            .findAll(text).map { it.value }.toList()
+        return (web + magnets).distinct()
+    }
+
+    /** magnet:, .torrent file path, or .m3u8 playlist - routed by the Rust core. */
+    fun isDirectSource(u: String): Boolean =
+        u.startsWith("magnet:", true) || u.endsWith(".torrent", true) || u.contains(".m3u8", true)
 
     fun host(url: String): String =
         runCatching { URI(url).host?.removePrefix("www.")?.lowercase() ?: "" }.getOrDefault("")
